@@ -1079,8 +1079,10 @@ public class MainActivity extends Activity {
             try { webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
             isShowingCachedShell = true;
             pendingRetryOnReconnect = true;
+            pendingLibraryOpenAfterCacheLoad = true;
             showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
             String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
+            if (!cachedUrl.contains("/kutuphane")) cachedUrl = cachedUrl.replaceAll("/$", "") + "/kutuphane";
             webView.loadUrl(cachedUrl);
             return;
         }
