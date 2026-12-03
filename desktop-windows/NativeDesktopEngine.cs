@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -767,6 +768,14 @@ public sealed partial class NativeDesktopEngine : IDisposable
     private Task? _acceptLoopTask;
     private int _disposed;
 
+    /// <summary>
+    /// Per-launch capability token for the loopback proxy. URLs issued via
+    /// GetLocal*Url carry it as ?k= so media-element requests that do not
+    /// send an Origin header can still be authorized without going
+    /// fail-open. It is never persisted to disk.
+    /// </summary>
+    private string _accessToken = string.Empty;
+
     public Func<string, string, AttestationChallengeData?, CancellationToken, Task<string?>>? PageBoundPoTokenMinter { get; set; }
 
     public int Port { get; private set; }
@@ -815,7 +824,8 @@ public sealed partial class NativeDesktopEngine : IDisposable
         {
             throw new InvalidOperationException("Local audio HTTP server has not been started.");
         }
-        return $"http://127.0.0.1:{Port}{NativeAudioPathPrefix}{videoId}";
+        string url = $"http://127.0.0.1:{Port}{NativeAudioPathPrefix}{videoId}";
+        return AppendProxyToken(url);
     }
 
     public string GetLocalVideoUrl(string videoId)
@@ -828,7 +838,8 @@ public sealed partial class NativeDesktopEngine : IDisposable
         {
             throw new InvalidOperationException("Local audio HTTP server has not been started.");
         }
-        return $"http://127.0.0.1:{Port}{NativeVideoPathPrefix}{videoId}";
+        string url = $"http://127.0.0.1:{Port}{NativeVideoPathPrefix}{videoId}";
+        return AppendProxyToken(url);
     }
 
     public string GetLocalPrefetchUrl(string videoId)
@@ -841,7 +852,15 @@ public sealed partial class NativeDesktopEngine : IDisposable
         {
             throw new InvalidOperationException("Local audio HTTP server has not been started.");
         }
-        return $"http://127.0.0.1:{Port}{PrefetchPathPrefix}{videoId}";
+        string url = $"http://127.0.0.1:{Port}{PrefetchPathPrefix}{videoId}";
+        return AppendProxyToken(url);
+    }
+
+    private string AppendProxyToken(string url)
+    {
+        if (string.IsNullOrEmpty(_accessToken)) return url;
+        string sep = url.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+        return $"{url}{sep}k={_accessToken}";
     }
 
     public IReadOnlyList<ClientHealthSnapshot> GetClientHealthSnapshot() =>
@@ -971,6 +990,11 @@ public sealed partial class NativeDesktopEngine : IDisposable
             return;
         }
 
+        if (string.IsNullOrEmpty(_accessToken))
+        {
+            _accessToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        }
+
         Exception? lastError = null;
         for (int attempt = 0; attempt < 5; attempt++)
         {
@@ -1035,11 +1059,44 @@ public sealed partial class NativeDesktopEngine : IDisposable
     {
         try
         {
-            string? origin = context.Request.Headers["Origin"];
-            if (!IsAllowedOriginHeader(origin, out _))
+            // Fail-closed loopback gate (defense in depth — the listener only
+            // binds 127.0.0.1, but Host/RemoteEndPoint are still verified so a
+            // smuggled non-loopback request can never be served):
+            // 1. Host + RemoteEndPoint must be loopback.
+            // 2. If an Origin header is present it must be an explicit
+            //    allowlisted production origin or a loopback origin.
+            // 3. If Origin is absent (e.g. <audio>/<video> media elements do
+            //    not reliably send Origin), the request is allowed only when
+            //    its Referer is an allowlisted page origin OR it carries the
+            //    per-launch capability token (?k=) issued via GetLocal*Url.
+            // A missing Origin is therefore never authorized by itself, while
+            // WebView2 production hosts (allowlisted Origin/Referer) and
+            // tokenized media URLs keep working.
+            if (!IsLoopbackRequestHost(context.Request) ||
+                !IsLoopbackRemoteEndPoint(context.Request))
             {
                 await WritePlainErrorAsync(context.Response, 403, "Forbidden origin", ct).ConfigureAwait(false);
                 return;
+            }
+
+            string? origin = context.Request.Headers["Origin"];
+            bool hasOrigin = !string.IsNullOrWhiteSpace(origin);
+            bool originAllowed = IsAllowedOriginHeader(origin, out _);
+            if (hasOrigin && !originAllowed)
+            {
+                await WritePlainErrorAsync(context.Response, 403, "Forbidden origin", ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (!hasOrigin)
+            {
+                bool refererAllowed = IsAllowedRefererHeader(context.Request.Headers["Referer"], out _);
+                bool tokenAllowed = HasValidProxyToken(context.Request);
+                if (!refererAllowed && !tokenAllowed)
+                {
+                    await WritePlainErrorAsync(context.Response, 403, "Forbidden origin", ct).ConfigureAwait(false);
+                    return;
+                }
             }
 
             string path = context.Request.Url?.AbsolutePath ?? string.Empty;
@@ -1048,7 +1105,7 @@ public sealed partial class NativeDesktopEngine : IDisposable
             string method = context.Request.HttpMethod?.ToUpperInvariant() ?? "GET";
             if (method == "OPTIONS")
             {
-                ApplyCorsHeaders(context.Response, context.Request, wildcardOrigin: isNativeVideoRoute);
+                ApplyCorsHeaders(context.Response, context.Request);
                 context.Response.StatusCode = 204;
                 context.Response.StatusDescription = "No Content";
                 context.Response.ContentLength64 = 0;
@@ -1057,9 +1114,9 @@ public sealed partial class NativeDesktopEngine : IDisposable
 
             if (method != "GET" && method != "HEAD")
             {
-                ApplyCorsHeaders(context.Response, context.Request, wildcardOrigin: isNativeVideoRoute);
+                ApplyCorsHeaders(context.Response, context.Request);
                 context.Response.AddHeader("Allow", "GET, HEAD, OPTIONS");
-                await WritePlainErrorAsync(context.Response, 405, "Method Not Allowed", ct, wildcardOrigin: isNativeVideoRoute).ConfigureAwait(false);
+                await WritePlainErrorAsync(context.Response, 405, "Method Not Allowed", ct).ConfigureAwait(false);
                 return;
             }
 
@@ -1089,7 +1146,7 @@ public sealed partial class NativeDesktopEngine : IDisposable
                 string videoClipId = path[NativeVideoPathPrefix.Length..].Trim();
                 if (!IsValidVideoId(videoClipId))
                 {
-                    await WritePlainErrorAsync(context.Response, 400, "Invalid video ID", ct, wildcardOrigin: true).ConfigureAwait(false);
+                    await WritePlainErrorAsync(context.Response, 400, "Invalid video ID", ct).ConfigureAwait(false);
                     return;
                 }
 
@@ -1154,9 +1211,12 @@ public sealed partial class NativeDesktopEngine : IDisposable
     private static bool IsAllowedOriginHeader(string? origin, out string matchedOrigin)
     {
         matchedOrigin = AllowedOrigin;
-        if (string.IsNullOrEmpty(origin))
+        if (string.IsNullOrWhiteSpace(origin))
         {
-            return true;
+            // Fail closed: callers must treat a missing Origin as unauthorized
+            // unless the Referer/token fallback in HandleHttpContextAsync
+            // explicitly allows the request.
+            return false;
         }
 
         foreach (string candidate in AllowedOrigins)
@@ -1181,14 +1241,119 @@ public sealed partial class NativeDesktopEngine : IDisposable
         return false;
     }
 
+    private static bool IsAllowedRefererHeader(string? referer, out string matchedOrigin)
+    {
+        matchedOrigin = AllowedOrigin;
+        if (string.IsNullOrWhiteSpace(referer) ||
+            !Uri.TryCreate(referer, UriKind.Absolute, out Uri? uri))
+        {
+            return false;
+        }
+
+        foreach (string candidate in AllowedOrigins)
+        {
+            if (string.Equals(uri.GetLeftPart(UriPartial.Authority), candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedOrigin = candidate;
+                return true;
+            }
+        }
+
+        if ((uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ||
+             uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) &&
+            (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+             uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)))
+        {
+            matchedOrigin = uri.GetLeftPart(UriPartial.Authority);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsLoopbackHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        string trimmed = host.Trim();
+        if (trimmed.StartsWith("[", StringComparison.Ordinal))
+        {
+            int bracket = trimmed.IndexOf(']');
+            if (bracket > 0) trimmed = trimmed[1..bracket];
+        }
+        else
+        {
+            int colon = trimmed.LastIndexOf(':');
+            if (colon > 0) trimmed = trimmed[..colon];
+        }
+        return trimmed.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("::1", StringComparison.OrdinalIgnoreCase) ||
+               IPAddress.TryParse(trimmed, out IPAddress? ip) && IPAddress.IsLoopback(ip);
+    }
+
+    private static bool IsLoopbackRequestHost(HttpListenerRequest request)
+    {
+        string? hostHeader = request.Headers["Host"];
+        if (!string.IsNullOrWhiteSpace(hostHeader) && IsLoopbackHost(hostHeader))
+        {
+            return true;
+        }
+        return request.Url is not null && IsLoopbackHost(request.Url.Host);
+    }
+
+    private static bool IsLoopbackRemoteEndPoint(HttpListenerRequest request)
+    {
+        try
+        {
+            IPEndPoint? remote = request.RemoteEndPoint;
+            return remote is not null && IPAddress.IsLoopback(remote.Address);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool HasValidProxyToken(HttpListenerRequest request)
+    {
+        if (string.IsNullOrEmpty(_accessToken)) return false;
+        string? query = request.Url?.Query;
+        if (string.IsNullOrEmpty(query) || query.Length < 2) return false;
+        string? provided = null;
+        foreach (string pair in query.Substring(1).Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq <= 0) continue;
+            string key = Uri.UnescapeDataString(pair[..eq].Trim());
+            if (string.Equals(key, "k", StringComparison.Ordinal))
+            {
+                provided = Uri.UnescapeDataString(pair[(eq + 1)..].Trim());
+                break;
+            }
+        }
+        if (string.IsNullOrEmpty(provided) || provided.Length != _accessToken.Length) return false;
+        return CryptographicOperations.FixedTimeEquals(
+            Encoding.ASCII.GetBytes(provided),
+            Encoding.ASCII.GetBytes(_accessToken));
+    }
+
     private static void ApplyCorsHeaders(HttpListenerResponse response, HttpListenerRequest request, bool wildcardOrigin = false)
     {
-        string corsOrigin = "*";
-        if (!wildcardOrigin)
+        // Wildcard CORS (Access-Control-Allow-Origin: *) is intentionally
+        // disabled on every loopback route, including WebVideo: the response
+        // only ever echoes an allowlisted origin. The wildcardOrigin
+        // parameter is retained for call-site compatibility and ignored.
+        _ = wildcardOrigin;
+        string corsOrigin = AllowedOrigin;
+        if (IsAllowedOriginHeader(request.Headers["Origin"], out string matched))
         {
-            IsAllowedOriginHeader(request.Headers["Origin"], out corsOrigin);
-            response.Headers["Vary"] = "Origin";
+            corsOrigin = matched;
         }
+        else if (IsAllowedRefererHeader(request.Headers["Referer"], out string refererMatched))
+        {
+            corsOrigin = refererMatched;
+        }
+        response.Headers["Vary"] = "Origin";
         response.Headers["Access-Control-Allow-Origin"] = corsOrigin;
         response.Headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS";
         response.Headers["Access-Control-Allow-Headers"] = "Range, Content-Type";
@@ -1212,7 +1377,10 @@ public sealed partial class NativeDesktopEngine : IDisposable
         byte[] bytes = Encoding.UTF8.GetBytes(message);
         response.StatusCode = statusCode;
         response.ContentType = "text/plain; charset=utf-8";
-        response.Headers["Access-Control-Allow-Origin"] = wildcardOrigin ? "*" : AllowedOrigin;
+        // Never emit a wildcard origin (see ApplyCorsHeaders); error bodies
+        // only ever echo the default allowlisted origin.
+        _ = wildcardOrigin;
+        response.Headers["Access-Control-Allow-Origin"] = AllowedOrigin;
         response.Headers["Cache-Control"] = "no-store";
         response.ContentLength64 = bytes.Length;
         await response.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
@@ -1291,7 +1459,8 @@ public sealed partial class NativeDesktopEngine : IDisposable
         ActiveTrackChunkCache chunkCache = isVideo ? _videoChunkCache : _chunkCache;
         ClientHealthTracker healthTracker = isVideo ? _videoHealthTracker : _healthTracker;
         string defaultMime = isVideo ? "video/mp4" : "audio/mp4";
-        bool wildcardOrigin = isVideo;
+        // Video used to opt into wildcard CORS; now allowlist-only like audio.
+        bool wildcardOrigin = false;
 
         Task<ResolvedAudio?> ResolveMedia(bool forceRefresh, IReadOnlySet<string>? excluded) =>
             isVideo

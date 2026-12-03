@@ -65,8 +65,11 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
 
@@ -147,6 +150,18 @@ public class MainActivity extends Activity {
             + "  } catch (_) {}"
             + "})();";
 
+    /**
+     * Only pages served from these hosts may call the privileged JS bridge methods
+     * (stream resolution, downloads, device-audio scan, APK updates). Every other
+     * in-app host (e.g. third-party download pages) stays bridge-less. Playback
+     * control methods only steer this app's own player and stay ungated.
+     */
+    private static final Set<String> TRUSTED_BRIDGE_HOSTS = new HashSet<>(Arrays.asList(
+            "kurfanova.github.io",
+            "kurfanova.kurfa.workers.dev",
+            "kurfatest.kurfa.workers.dev"
+    ));
+
     private static final Set<String> IN_APP_HOSTS = new HashSet<>(Arrays.asList(
             "kurfanova.github.io",
             "kurfanova.kurfa.workers.dev",
@@ -169,10 +184,28 @@ public class MainActivity extends Activity {
     private volatile String pendingAudioScanRequestId = null;
     private static final String LOCAL_AUDIO_PATH_PREFIX = "/__kurfa_local_audio/";
     private volatile String activeWebOrigin = "https://kurfanova.github.io";
+    /**
+     * Last committed main-frame page URL, updated on the UI thread (see
+     * {@code onPageFinished}). Read from JavaBridge threads via {@link #isTrustedBridgeOrigin()}.
+     */
+    private volatile String currentPageUrl = TARGET_URL;
     private boolean triedFallbackUrl = false;
     private String lastFailedUrl = TARGET_URL;
     private int originalSystemUiVisibility;
-    private final ExecutorService nativeExecutor = Executors.newCachedThreadPool();
+    /**
+     * Bounded worker pool: bridge calls from page JS must never spawn unbounded
+     * threads. Excess work is rejected (AbortPolicy) instead of queued forever.
+     */
+    private final ExecutorService nativeExecutor = new ThreadPoolExecutor(
+            2, 4, 60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(32),
+            runnable -> {
+                Thread t = new Thread(runnable, "KurfaNativeWorker");
+                t.setDaemon(true);
+                return t;
+            },
+            new ThreadPoolExecutor.AbortPolicy()
+    );
     private PowerManager.WakeLock playbackWakeLock;
 
     private static final class PendingDownload {
@@ -207,6 +240,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void saveDataUrl(String dataUrl, String fileName, String mimeType) {
+            if (!isTrustedBridgeOrigin()) return;
             saveDataUrlToDownloads(dataUrl, fileName, mimeType);
         }
 
@@ -255,6 +289,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void invalidateAudioStream(String videoId) {
+            if (!isTrustedBridgeOrigin()) return;
             KurfaNativeEngine.invalidateStream(KurfaNativeEngine.extractVideoId(videoId));
         }
 
@@ -262,7 +297,8 @@ public class MainActivity extends Activity {
         public void resolveAudioStreamAsync(String videoId, String requestId) {
             final String safeId = requestId == null ? "" : requestId.replaceAll("[^A-Za-z0-9_-]", "");
             if (safeId.isEmpty()) return;
-            nativeExecutor.execute(() -> {
+            if (!isTrustedBridgeOrigin()) return;
+            if (!submitNativeTask(() -> {
                 JSONObject res = new JSONObject();
                 try {
                     KurfaNativeEngine.ResolvedAudio resolved = KurfaNativeEngine.resolveAudioStream(videoId);
@@ -286,17 +322,32 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) {}
                 }
                 dispatchJsCallback("__kurfaNativeStreamCallback", safeId, res.toString());
-            });
+            })) {
+                JSONObject rejectedRes = new JSONObject();
+                try {
+                    rejectedRes.put("success", false);
+                    rejectedRes.put("error", "Native worker busy");
+                } catch (Exception ignored) {}
+                dispatchJsCallback("__kurfaNativeStreamCallback", safeId, rejectedRes.toString());
+            }
         }
 
         @JavascriptInterface
         public void searchTracksAsync(String query, boolean filterSingles, String requestId) {
             final String safeId = requestId == null ? "" : requestId.replaceAll("[^A-Za-z0-9_-]", "");
             if (safeId.isEmpty()) return;
-            nativeExecutor.execute(() -> {
+            if (!isTrustedBridgeOrigin()) return;
+            if (!submitNativeTask(() -> {
                 JSONObject res = KurfaNativeEngine.searchYouTubeLocal(query, filterSingles);
                 dispatchJsCallback("__kurfaNativeSearchCallback", safeId, res.toString());
-            });
+            })) {
+                JSONObject rejectedRes = new JSONObject();
+                try {
+                    rejectedRes.put("success", false);
+                    rejectedRes.put("results", new org.json.JSONArray());
+                } catch (Exception ignored) {}
+                dispatchJsCallback("__kurfaNativeSearchCallback", safeId, rejectedRes.toString());
+            }
         }
 
         @JavascriptInterface
@@ -378,16 +429,19 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void prefetchNative(String videoId) {
+            if (!isTrustedBridgeOrigin()) return;
             KurfaNativeEngine.prefetchAudioAsync(videoId);
         }
 
         @JavascriptInterface
         public String getLocalNativeVideoUrl(String videoId) {
+            if (!isTrustedBridgeOrigin()) return null;
             return KurfaNativeEngine.getLocalNativeVideoUrl(videoId);
         }
 
         @JavascriptInterface
         public void checkForUpdates() {
+            if (!isTrustedBridgeOrigin()) return;
             ApkAutoUpdater.checkInteractive(MainActivity.this, nativeExecutor, webView);
         }
 
@@ -395,6 +449,7 @@ public class MainActivity extends Activity {
         public void scanLocalDeviceAudioAsync(String requestId) {
             final String safeId = requestId == null ? "" : requestId.replaceAll("[^A-Za-z0-9_-]", "");
             if (safeId.isEmpty()) return;
+            if (!isTrustedBridgeOrigin()) return;
 
             String perm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                     ? Manifest.permission.READ_MEDIA_AUDIO
@@ -412,9 +467,10 @@ public class MainActivity extends Activity {
         public void downloadMediaAsync(String videoId, String format, String title, String requestId) {
             final String safeId = requestId == null ? "" : requestId.replaceAll("[^A-Za-z0-9_-]", "");
             if (safeId.isEmpty()) return;
+            if (!isTrustedBridgeOrigin()) return;
             final boolean wantVideo = "mp4".equalsIgnoreCase(format) || "video".equalsIgnoreCase(format);
 
-            nativeExecutor.execute(() -> {
+            if (!submitNativeTask(() -> {
                 JSONObject res = new JSONObject();
                 try {
                     KurfaNativeEngine.ResolvedAudio media = KurfaNativeEngine.resolveMediaForDownload(videoId, wantVideo);
@@ -469,12 +525,19 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) {}
                 }
                 dispatchJsCallback("__kurfaNativeDownloadCallback", safeId, res.toString());
-            });
+            })) {
+                JSONObject rejectedRes = new JSONObject();
+                try {
+                    rejectedRes.put("success", false);
+                    rejectedRes.put("error", "Native worker busy");
+                } catch (Exception ignored) {}
+                dispatchJsCallback("__kurfaNativeDownloadCallback", safeId, rejectedRes.toString());
+            }
         }
     }
 
     private void executeLocalDeviceAudioScan(String safeId) {
-        nativeExecutor.execute(() -> {
+        if (!submitNativeTask(() -> {
             JSONObject res = new JSONObject();
             org.json.JSONArray tracks = new org.json.JSONArray();
             try {
@@ -555,7 +618,15 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {}
             }
             dispatchJsCallback("__kurfaNativeLocalAudioCallback", safeId, res.toString());
-        });
+        })) {
+            JSONObject rejectedRes = new JSONObject();
+            try {
+                rejectedRes.put("success", false);
+                rejectedRes.put("error", "Native worker busy");
+                rejectedRes.put("tracks", new org.json.JSONArray());
+            } catch (Exception ignored) {}
+            dispatchJsCallback("__kurfaNativeLocalAudioCallback", safeId, rejectedRes.toString());
+        }
     }
 
     private static String cleanLocalAudioField(String raw) {
@@ -684,6 +755,40 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * True only when the WebView's current main-frame page is served from a trusted
+     * app origin. Called from JavaBridge threads, so it reads the volatile
+     * {@link #currentPageUrl} instead of touching the WebView off the UI thread.
+     */
+    private boolean isTrustedBridgeOrigin() {
+        String url = currentPageUrl;
+        if (url == null || url.isEmpty()) {
+            return false;
+        }
+        Uri uri = Uri.parse(url);
+        if (!"https".equalsIgnoreCase(uri.getScheme())) {
+            return false;
+        }
+        String host = uri.getHost();
+        if (host == null || host.isEmpty()) {
+            return false;
+        }
+        return TRUSTED_BRIDGE_HOSTS.contains(host.toLowerCase(Locale.ROOT));
+    }
+
+    /** Submits bounded native work; returns false (instead of throwing) when the pool is saturated. */
+    private boolean submitNativeTask(Runnable task) {
+        if (task == null || nativeExecutor.isShutdown()) {
+            return false;
+        }
+        try {
+            nativeExecutor.execute(task);
+            return true;
+        } catch (RejectedExecutionException rejected) {
+            return false;
+        }
+    }
+
     private void dispatchJsCallback(String fnName, String safeRequestId, String jsonPayload) {
         runOnUiThread(() -> {
             if (webView == null) return;
@@ -751,7 +856,7 @@ public class MainActivity extends Activity {
         KurfaAndroidBridge androidBridge = new KurfaAndroidBridge();
         webView.addJavascriptInterface(androidBridge, "KurfaAndroidBridge");
         webView.addJavascriptInterface(androidBridge, "KurfaAndroid");
-        nativeExecutor.execute(KurfaNativeEngine::ensureLocalProxyStarted);
+        submitNativeTask(KurfaNativeEngine::ensureLocalProxyStarted);
 
         webView.setWebChromeClient(new KurfaWebChromeClient());
         webView.setWebViewClient(new KurfaWebViewClient());
@@ -1524,6 +1629,14 @@ public class MainActivity extends Activity {
                 return false;
             }
             return handleUrlNavigation(Uri.parse(url), true, true);
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            super.onPageFinished(view, url);
+            if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                currentPageUrl = url;
+            }
         }
 
         @Override

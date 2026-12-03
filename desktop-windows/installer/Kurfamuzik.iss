@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "1.2.9"
+  #define MyAppVersion "1.2.10"
 #endif
 #define MyAppGuid "{8E3A4F21-7C9B-4D82-A1F6-3E92D5B74C10}"
 #ifndef SourceDir
@@ -56,8 +56,8 @@ turkish.RunOnStartupTask=Windows açılışında başlat
 english.RunOnStartupTask=Run automatically when Windows starts
 turkish.AdditionalOptions=Başlangıç Seçenekleri:
 english.AdditionalOptions=Startup Options:
-turkish.DeleteUserDataPrompt=Favoriler, çalma listeleri ve ayarlar (user-data.json) da silinsin mi?%n%n'Hayır' seçerseniz gelecekte yeniden kurduğunuzda verileriniz korunur.
-english.DeleteUserDataPrompt=Do you also want to delete your favorites, playlists, and settings (user-data.json)?%n%nIf you select 'No', your data will be preserved for future installations.
+turkish.DeleteUserDataPrompt=Favoriler, çalma listeleri, ayarlar (user-data.json) ve WebView2 verileri (Data/WebView2) da silinsin mi?%n%n'Hayır' seçerseniz gelecekte yeniden kurduğunuzda verileriniz korunur.
+english.DeleteUserDataPrompt=Do you also want to delete your favorites, playlists, settings (user-data.json), and WebView2 data (Data/WebView2)?%n%nIf you select 'No', your data will be preserved for future installations.
 turkish.AlreadyInstalledPrompt=Kurfamüzik (v%1) bilgisayarınızda zaten kurulu.%n%nMevcut program dosyaları temizlenip v%2 sürümü üzerine kurulacaktır. Favorileriniz, çalma listeleriniz ve ayarlarınız korunur.%n%nDevam etmek istiyor musunuz?
 english.AlreadyInstalledPrompt=Kurfamüzik (v%1) is already installed on your computer.%n%nExisting program files will be replaced cleanly with v%2. Your favorites, playlists, and settings will be preserved.%n%nDo you want to continue?
 
@@ -90,7 +90,11 @@ Root: HKCU; Subkey: "Software\KurfaCore\KurfanovaMuzik"; ValueType: string; Valu
 Root: HKCU; Subkey: "Software\KurfaCore\KurfanovaMuzik"; ValueType: string; ValueName: "Version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}\Data"
+; Updates/Logs are ephemeral and always removed. Data (WebView2 profile:
+; localStorage, toast artwork) is intentionally NOT listed here so it can
+; be preserved when the user answers No to the purge prompt in
+; CurUninstallStepChanged below. Deleting it here would wipe it even
+; when the user explicitly asked to keep their data.
 Type: filesandordirs; Name: "{app}\Updates"
 Type: filesandordirs; Name: "{app}\Logs"
 Type: files; Name: "{app}\kurfanova.ico"
@@ -211,6 +215,17 @@ begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Kurfamüzik');
 end;
 
+function XCopyTree(Source, Dest: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec('xcopy.exe',
+    '"' + Source + '\*" "' + Dest + '\" /E /I /Y /Q',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if Result and (ResultCode <> 0) then
+    Result := False;
+end;
+
 procedure MigrateAndCleanLegacyInstall;
 var
   LegacyDir: String;
@@ -232,14 +247,35 @@ begin
     if FileExists(LegacyDir + '\config.json') and (not FileExists(AppDir + '\config.json')) then
       FileCopy(LegacyDir + '\config.json', AppDir + '\config.json', True);
 
+    // Migrate the WebView2 profile (localStorage) into {app}\Data\WebView2 so
+    // favorites/playlists stored by the web UI survive the directory change.
+    // Never overwrite an existing profile; only migrate when the destination
+    // is missing. Legacy nested (Data\WebView2) wins over flat (WebView2).
+    if DirExists(LegacyDir + '\Data\WebView2') and not DirExists(AppDir + '\Data\WebView2') then
+    begin
+      ForceDirectories(AppDir + '\Data\WebView2');
+      XCopyTree(LegacyDir + '\Data\WebView2', AppDir + '\Data\WebView2');
+    end;
+    if DirExists(LegacyDir + '\WebView2') and not DirExists(AppDir + '\Data\WebView2') then
+    begin
+      ForceDirectories(AppDir + '\Data\WebView2');
+      XCopyTree(LegacyDir + '\WebView2', AppDir + '\Data\WebView2');
+    end;
+
     DeleteFile(LegacyDir + '\Kurfanova-Muzik-Windows.exe');
     DeleteFile(LegacyDir + '\KurfanovaMuzik.exe');
     DeleteFile(LegacyDir + '\kurfanova.ico');
 
-    if DirExists(LegacyDir + '\WebView2') then
-      DelTree(LegacyDir + '\WebView2', True, True, True);
-    if DirExists(LegacyDir + '\Data') then
-      DelTree(LegacyDir + '\Data', True, True, True);
+    // Only delete the legacy WebView2/Data trees once the profile exists at
+    // the destination (pre-existing or just migrated); otherwise keep them
+    // so a failed copy never destroys the user's data.
+    if DirExists(AppDir + '\Data\WebView2') then
+    begin
+      if DirExists(LegacyDir + '\WebView2') then
+        DelTree(LegacyDir + '\WebView2', True, True, True);
+      if DirExists(LegacyDir + '\Data') then
+        DelTree(LegacyDir + '\Data', True, True, True);
+    end;
     if DirExists(LegacyDir + '\Updates') then
       DelTree(LegacyDir + '\Updates', True, True, True);
     if DirExists(LegacyDir + '\updates') then
@@ -293,8 +329,16 @@ begin
   end
   else if CurUninstallStep = usPostUninstall then
   begin
-    if DirExists(AppDir + '\Data') then
-      DelTree(AppDir + '\Data', True, True, True);
+    // Ask first: Data (WebView2 profile/localStorage) must only be deleted
+    // when the user explicitly agrees to purge their data. Previously it
+    // was deleted unconditionally here (and via [UninstallDelete]) before
+    // the prompt, so answering 'No' could not preserve anything.
+    PurgeData := False;
+    if not UninstallSilent then
+    begin
+      PurgeData := MsgBox(CustomMessage('DeleteUserDataPrompt'), mbConfirmation, MB_YESNO) = IDYES;
+    end;
+
     if DirExists(AppDir + '\Updates') then
       DelTree(AppDir + '\Updates', True, True, True);
     if DirExists(AppDir + '\Logs') then
@@ -305,26 +349,25 @@ begin
       DeleteFile(LegacyDir + '\Kurfanova-Muzik-Windows.exe');
       DeleteFile(LegacyDir + '\KurfanovaMuzik.exe');
       DeleteFile(LegacyDir + '\kurfanova.ico');
-      if DirExists(LegacyDir + '\WebView2') then
-        DelTree(LegacyDir + '\WebView2', True, True, True);
-      if DirExists(LegacyDir + '\Data') then
-        DelTree(LegacyDir + '\Data', True, True, True);
       if DirExists(LegacyDir + '\Updates') then
         DelTree(LegacyDir + '\Updates', True, True, True);
       if DirExists(LegacyDir + '\updates') then
         DelTree(LegacyDir + '\updates', True, True, True);
       if DirExists(LegacyDir + '\Logs') then
         DelTree(LegacyDir + '\Logs', True, True, True);
-    end;
-
-    PurgeData := False;
-    if not UninstallSilent then
-    begin
-      PurgeData := MsgBox(CustomMessage('DeleteUserDataPrompt'), mbConfirmation, MB_YESNO) = IDYES;
+      if PurgeData then
+      begin
+        if DirExists(LegacyDir + '\WebView2') then
+          DelTree(LegacyDir + '\WebView2', True, True, True);
+        if DirExists(LegacyDir + '\Data') then
+          DelTree(LegacyDir + '\Data', True, True, True);
+      end;
     end;
 
     if PurgeData then
     begin
+      if DirExists(AppDir + '\Data') then
+        DelTree(AppDir + '\Data', True, True, True);
       if DirExists(AppDir) then
         DelTree(AppDir, True, True, True);
       if DirExists(LegacyDir) then
@@ -332,6 +375,9 @@ begin
     end
     else
     begin
+      // Keep {app}\Data (WebView2 profile), user-data.json and config.json
+      // so a later reinstall restores them. RemoveDir only succeeds for
+      // empty directories, so preserved data is never removed here.
       if DirExists(AppDir) then
         RemoveDir(AppDir);
       if DirExists(LegacyDir) then

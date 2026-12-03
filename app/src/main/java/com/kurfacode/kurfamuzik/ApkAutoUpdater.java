@@ -25,14 +25,17 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import okhttp3.Interceptor;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -47,12 +50,52 @@ public final class ApkAutoUpdater {
     private static final String MANIFEST_URL =
             "https://github.com/KurfaCore/kurfanova-app/releases/latest/download/apk-update.json";
 
+    /**
+     * Hard caps so a corrupt or hostile manifest can never drive unbounded I/O:
+     * update manifests are tiny JSON documents and APK payloads stay well below this.
+     */
+    private static final long MAX_MANIFEST_BYTES = 262144L;
+    private static final long MAX_APK_BYTES = 200L * 1024L * 1024L;
+    private static final long MIN_APK_BYTES = 1024L * 1024L;
+
+    /**
+     * Fail-closed transport guard: every network request (including each redirect hop)
+     * must stay on an HTTPS GitHub release host. Anything else aborts the call.
+     */
+    private static Interceptor trustedHostInterceptor() {
+        return chain -> {
+            okhttp3.Request request = chain.request();
+            if (!isTrustedReleaseUrl(request.url().toString())) {
+                throw new IOException("Untrusted update host");
+            }
+            return chain.proceed(request);
+        };
+    }
+
+    /** Short-lived manifest fetch: bounded total time and tiny payload. */
     private static final OkHttpClient UPDATE_CLIENT = new OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .addNetworkInterceptor(trustedHostInterceptor())
+            .build();
+
+    /**
+     * APK download: same host guard, but a longer overall deadline than the manifest
+     * client so a large APK on a slow connection can finish. Downloads are still
+     * bounded by the manifest-declared size and {@link #MAX_APK_BYTES}.
+     */
+    private static final OkHttpClient APK_CLIENT = new OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(300, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addNetworkInterceptor(trustedHostInterceptor())
             .build();
 
     private static final AtomicBoolean INTERACTIVE_LOCK = new AtomicBoolean(false);
@@ -86,7 +129,8 @@ public final class ApkAutoUpdater {
             return;
         }
 
-        executor.execute(() -> {
+        try {
+            executor.execute(() -> {
             try {
                 if (interactive) {
                     activity.runOnUiThread(() -> Toast.makeText(activity, "Güncelleme kontrol ediliyor...", Toast.LENGTH_SHORT).show());
@@ -106,15 +150,33 @@ public final class ApkAutoUpdater {
                         }
                         return;
                     }
-                    manifest = new JSONObject(resp.body().string());
+                    String manifestText = readBoundedString(resp.body(), MAX_MANIFEST_BYTES);
+                    if (manifestText == null) {
+                        if (interactive) {
+                            activity.runOnUiThread(() -> Toast.makeText(activity, "Güncelleme doğrulanamadı.", Toast.LENGTH_SHORT).show());
+                        }
+                        return;
+                    }
+                    manifest = new JSONObject(manifestText);
                 }
 
                 int latestCode = manifest.optInt("versionCode", 0);
                 String latestName = manifest.optString("versionName", "");
                 String apkUrl = manifest.optString("url", "");
-                String expectedSha256 = manifest.optString("sha256", "");
+                String expectedSha256 = manifest.optString("sha256", "").trim();
+                long expectedSize = manifest.optLong("size", 0L);
 
                 if (latestCode <= 0 || !isTrustedReleaseUrl(apkUrl)) {
+                    return;
+                }
+
+                // Fail closed: an update may only proceed when the manifest carries a
+                // well-formed SHA-256 and a plausible byte size. A bare URL or a missing
+                // hash/size must never be treated as implicitly verified.
+                if (!isValidSha256(expectedSha256) || expectedSize < MIN_APK_BYTES || expectedSize > MAX_APK_BYTES) {
+                    if (interactive) {
+                        activity.runOnUiThread(() -> Toast.makeText(activity, "Güncelleme doğrulanamadı.", Toast.LENGTH_SHORT).show());
+                    }
                     return;
                 }
 
@@ -145,24 +207,35 @@ public final class ApkAutoUpdater {
                 File targetApk = new File(updateDir, safeFileName);
                 File tempApk = new File(updateDir, "kurfanova-update.tmp");
 
-                if (!targetApk.exists() || !verifyApkFile(targetApk, expectedSha256)) {
+                if (!verifyApkFile(targetApk, expectedSha256, expectedSize)) {
                     Request apkReq = new Request.Builder().url(apkUrl).build();
-                    try (Response apkResp = UPDATE_CLIENT.newCall(apkReq).execute()) {
+                    try (Response apkResp = APK_CLIENT.newCall(apkReq).execute()) {
                         if (!apkResp.isSuccessful() || apkResp.body() == null) {
                             activity.runOnUiThread(() -> Toast.makeText(activity, "APK indirilemedi.", Toast.LENGTH_SHORT).show());
                             return;
                         }
                         ResponseBody body = apkResp.body();
                         long totalBytes = body.contentLength();
+                        // A declared Content-Length that contradicts the manifest size
+                        // means we are not receiving the expected artifact: abort.
+                        if (totalBytes > 0L && totalBytes != expectedSize) {
+                            activity.runOnUiThread(() -> Toast.makeText(activity, "İndirilen paket doğrulanamadı.", Toast.LENGTH_SHORT).show());
+                            return;
+                        }
                         long downloadedBytes = 0L;
                         long lastNotifyMs = 0L;
+                        boolean overflow = false;
                         try (InputStream is = body.byteStream();
                              FileOutputStream fos = new FileOutputStream(tempApk)) {
                             byte[] buf = new byte[16384];
                             int read;
                             while ((read = is.read(buf)) != -1) {
-                                fos.write(buf, 0, read);
                                 downloadedBytes += read;
+                                if (downloadedBytes > expectedSize || downloadedBytes > MAX_APK_BYTES) {
+                                    overflow = true;
+                                    break;
+                                }
+                                fos.write(buf, 0, read);
                                 long nowMs = System.currentTimeMillis();
                                 if (nowMs - lastNotifyMs >= 450L) {
                                     lastNotifyMs = nowMs;
@@ -176,9 +249,15 @@ public final class ApkAutoUpdater {
                             }
                             fos.flush();
                         }
+                        if (overflow) {
+                            //noinspection ResultOfMethodCallIgnored
+                            tempApk.delete();
+                            activity.runOnUiThread(() -> Toast.makeText(activity, "İndirilen paket doğrulanamadı.", Toast.LENGTH_SHORT).show());
+                            return;
+                        }
                     }
 
-                    if (!verifyApkFile(tempApk, expectedSha256)) {
+                    if (!verifyApkFile(tempApk, expectedSha256, expectedSize)) {
                         //noinspection ResultOfMethodCallIgnored
                         tempApk.delete();
                         activity.runOnUiThread(() -> Toast.makeText(activity, "İndirilen paket doğrulanamadı.", Toast.LENGTH_SHORT).show());
@@ -209,7 +288,15 @@ public final class ApkAutoUpdater {
             } finally {
                 if (interactive) INTERACTIVE_LOCK.set(false);
             }
-        });
+            });
+        } catch (RejectedExecutionException rejected) {
+            if (interactive) {
+                INTERACTIVE_LOCK.set(false);
+                activity.runOnUiThread(() -> Toast.makeText(activity, "Güncelleme denetlenemedi.", Toast.LENGTH_SHORT).show());
+            } else {
+                STARTUP_CHECK_DONE.set(false);
+            }
+        }
     }
 
     public static void resumePendingInstallIfPermitted(Activity activity) {
@@ -449,12 +536,55 @@ public final class ApkAutoUpdater {
                 || lower.endsWith(".githubusercontent.com");
     }
 
-    private static boolean verifyApkFile(File file, String expectedSha256) {
-        if (file == null || !file.exists() || file.length() < 1024 * 1024) {
+    private static boolean isValidSha256(String hash) {
+        if (hash == null) return false;
+        String trimmed = hash.trim();
+        if (trimmed.length() != 64) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Reads a small response body fully, returning null when it exceeds {@code maxBytes}.
+     * Used for the update manifest so a corrupt or hostile payload cannot be buffered
+     * without limit in memory.
+     */
+    private static String readBoundedString(ResponseBody body, long maxBytes) {
+        if (body == null) return null;
+        try {
+            okio.BufferedSource source = body.source();
+            // request() blocks until maxBytes+1 bytes are buffered or EOF is reached.
+            source.request(maxBytes + 1L);
+            if (source.buffer().size() > maxBytes) {
+                return null;
+            }
+            return source.readUtf8();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Fail-closed verification: the file must match the manifest-declared byte size
+     * exactly and hash to the manifest-declared SHA-256. A missing, malformed or
+     * mismatched hash/size is always a rejection, never a pass.
+     */
+    private static boolean verifyApkFile(File file, String expectedSha256, long expectedSize) {
+        if (file == null || !file.exists()) {
             return false;
         }
-        if (expectedSha256 == null || expectedSha256.trim().isEmpty()) {
-            return true;
+        if (!isValidSha256(expectedSha256)) {
+            return false;
+        }
+        if (expectedSize < MIN_APK_BYTES || expectedSize > MAX_APK_BYTES) {
+            return false;
+        }
+        if (file.length() != expectedSize) {
+            return false;
         }
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");

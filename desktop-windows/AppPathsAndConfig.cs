@@ -269,8 +269,12 @@ public sealed class AppPaths
         {
             try
             {
-                Directory.CreateDirectory(paths.InstallDir);
                 string payload = string.IsNullOrWhiteSpace(rawJson) ? "{}" : rawJson;
+                // Fail closed: never overwrite good user data with malformed
+                // or absurdly large payloads sent over the bridge.
+                if (payload.Length > 10_000_000) return false;
+                using (JsonDocument.Parse(payload)) { }
+                Directory.CreateDirectory(paths.InstallDir);
                 string tmpPath = paths.UserDataPath + ".tmp";
                 File.WriteAllText(tmpPath, payload, System.Text.Encoding.UTF8);
                 File.Move(tmpPath, paths.UserDataPath, overwrite: true);

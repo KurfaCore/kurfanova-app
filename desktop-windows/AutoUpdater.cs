@@ -211,8 +211,7 @@ public sealed class AutoUpdater : IDisposable
             long effectiveSize = useInstaller ? installerSize : expectedSize;
 
             if (string.IsNullOrWhiteSpace(effectiveUrl) ||
-                (!useInstaller && (string.IsNullOrWhiteSpace(effectiveSha256) || effectiveSha256.Length != 64)) ||
-                (useInstaller && !string.IsNullOrWhiteSpace(effectiveSha256) && effectiveSha256.Length != 64))
+                !IsValidSha256(effectiveSha256))
             {
                 return new UpdateCheckResult("error", _currentVersion, null, 0, null, "Sürüm verisi eksik veya bozuk.");
             }
@@ -619,7 +618,7 @@ public sealed class AutoUpdater : IDisposable
 
             if (string.IsNullOrWhiteSpace(vStr) ||
                 string.IsNullOrWhiteSpace(path) ||
-                (!isInstaller && string.IsNullOrWhiteSpace(sha)) ||
+                !IsValidSha256(sha) ||
                 !TryParseNormalizedVersion(vStr, out version) ||
                 !File.Exists(path) ||
                 !VerifyFileIntegrity(path, expectedSize, sha))
@@ -688,6 +687,21 @@ public sealed class AutoUpdater : IDisposable
         catch { }
     }
 
+    private static bool IsValidSha256(string? expectedSha256)
+    {
+        if (string.IsNullOrWhiteSpace(expectedSha256)) return false;
+        string trimmed = expectedSha256.Trim();
+        if (trimmed.Length != 64) return false;
+        foreach (char c in trimmed)
+        {
+            bool isHex = (c >= '0' && c <= '9') ||
+                         (c >= 'a' && c <= 'f') ||
+                         (c >= 'A' && c <= 'F');
+            if (!isHex) return false;
+        }
+        return true;
+    }
+
     private static bool VerifyFileIntegrity(string path, long expectedSize, string? expectedSha256)
     {
         try
@@ -703,9 +717,12 @@ public sealed class AutoUpdater : IDisposable
                 return false;
             }
 
-            if (string.IsNullOrWhiteSpace(expectedSha256))
+            // Fail closed: a missing/empty/invalid SHA-256 must never be treated as verified.
+            // The previous >=1MB-only check allowed an attacker-controlled manifest without
+            // a hash to stage an arbitrary executable.
+            if (!IsValidSha256(expectedSha256))
             {
-                return true;
+                return false;
             }
 
             fs.Position = 0;
@@ -713,7 +730,7 @@ public sealed class AutoUpdater : IDisposable
             string actual = Convert.ToHexString(hash).ToLowerInvariant();
             return CryptographicOperations.FixedTimeEquals(
                 Encoding.ASCII.GetBytes(actual),
-                Encoding.ASCII.GetBytes(expectedSha256.Trim().ToLowerInvariant()));
+                Encoding.ASCII.GetBytes(expectedSha256!.Trim().ToLowerInvariant()));
         }
         catch
         {

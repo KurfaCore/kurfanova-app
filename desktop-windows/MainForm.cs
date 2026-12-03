@@ -1110,12 +1110,17 @@ public sealed class MainForm : Form
                         ? udEl.GetString()
                         : udEl.GetRawText();
                 }
-                else if (payload.TryGetProperty("data", out JsonElement udObjEl) && udObjEl.ValueKind == JsonValueKind.Object)
+                else if (payload.TryGetProperty("data", out JsonElement udDataEl))
                 {
-                    saveUserDataJson = udObjEl.GetRawText();
+                    saveUserDataJson = udDataEl.ValueKind == JsonValueKind.String
+                        ? udDataEl.GetString()
+                        : udDataEl.GetRawText();
                 }
                 else if (string.Equals(action, "SAVE_USER_DATA", StringComparison.OrdinalIgnoreCase))
                 {
+                    // Backward compatible: web may send the whole payload as the
+                    // user-data object (or as a bare JSON string). Preserve the
+                    // original behavior of treating payload itself as user data.
                     saveUserDataJson = payload.GetRawText();
                 }
                 if (payload.TryGetProperty("key", out JsonElement keyEl) &&
@@ -1142,6 +1147,26 @@ public sealed class MainForm : Form
                             settingMinimizeToTray = v;
                             break;
                     }
+                }
+            }
+            else if (string.Equals(action, "SAVE_USER_DATA", StringComparison.OrdinalIgnoreCase))
+            {
+                if (root.TryGetProperty("payload", out JsonElement rawPayload) &&
+                    rawPayload.ValueKind == JsonValueKind.String)
+                {
+                    saveUserDataJson = rawPayload.GetString();
+                }
+                else if (root.TryGetProperty("dataJson", out JsonElement rootUd))
+                {
+                    saveUserDataJson = rootUd.ValueKind == JsonValueKind.String
+                        ? rootUd.GetString()
+                        : rootUd.GetRawText();
+                }
+                else if (root.TryGetProperty("data", out JsonElement rootData))
+                {
+                    saveUserDataJson = rootData.ValueKind == JsonValueKind.String
+                        ? rootData.GetString()
+                        : rootData.GetRawText();
                 }
             }
         }

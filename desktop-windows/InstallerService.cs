@@ -328,6 +328,21 @@ public static class InstallerService
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string legacyAppData = Path.Combine(localAppData, "KurfanovaMuzik");
 
+        string oldNestedWebView2 = Path.Combine(legacyAppData, "Data", "WebView2");
+        if (!string.Equals(Path.GetFullPath(oldNestedWebView2), Path.GetFullPath(targetPaths.WebView2DataDir), StringComparison.OrdinalIgnoreCase) &&
+            Directory.Exists(oldNestedWebView2))
+        {
+            try
+            {
+                if (!Directory.Exists(targetPaths.WebView2DataDir) || Directory.GetFileSystemEntries(targetPaths.WebView2DataDir).Length == 0)
+                {
+                    CopyDirectory(oldNestedWebView2, targetPaths.WebView2DataDir);
+                    try { Directory.Delete(oldNestedWebView2, recursive: true); } catch { }
+                }
+            }
+            catch { }
+        }
+
         string oldFlatWebView2 = Path.Combine(legacyAppData, "WebView2");
         if (!string.Equals(Path.GetFullPath(oldFlatWebView2), Path.GetFullPath(targetPaths.WebView2DataDir), StringComparison.OrdinalIgnoreCase) &&
             Directory.Exists(oldFlatWebView2))
@@ -1025,25 +1040,27 @@ public static class InstallerService
             }
 
             string legacyFlatWebView2 = Path.Combine(paths.InstallDir, "WebView2");
-            if (Directory.Exists(legacyFlatWebView2))
+            if (purgeData && Directory.Exists(legacyFlatWebView2))
             {
                 try { Directory.Delete(legacyFlatWebView2, recursive: true); } catch { }
             }
 
-            if (Directory.Exists(paths.WebView2DataDir))
-            {
-                try { Directory.Delete(paths.WebView2DataDir, recursive: true); } catch { }
-            }
-
             if (purgeData)
             {
+                if (Directory.Exists(paths.WebView2DataDir))
+                {
+                    try { Directory.Delete(paths.WebView2DataDir, recursive: true); } catch { }
+                }
                 try { if (File.Exists(paths.ConfigPath)) File.Delete(paths.ConfigPath); } catch { }
                 try { if (File.Exists(paths.UserDataPath)) File.Delete(paths.UserDataPath); } catch { }
                 try { if (Directory.Exists(paths.DataDir)) Directory.Delete(paths.DataDir, recursive: true); } catch { }
             }
             else
             {
-                try { if (File.Exists(paths.ConfigPath)) File.Delete(paths.ConfigPath); } catch { }
+                // Preserve Data/WebView2 (WebView2 profile/localStorage), user-data.json
+                // and config.json so a reinstall restores them. Previously the
+                // WebView2 profile and config were deleted even when purgeData
+                // was false, despite the uninstall prompt promising preservation.
                 if (Directory.Exists(paths.DataDir) && Directory.GetFileSystemEntries(paths.DataDir).Length == 0)
                 {
                     try { Directory.Delete(paths.DataDir, recursive: false); } catch { }
@@ -1053,7 +1070,8 @@ public static class InstallerService
             foreach (string file in Directory.EnumerateFiles(paths.InstallDir))
             {
                 string name = Path.GetFileName(file);
-                if (!purgeData && name.Equals("user-data.json", StringComparison.OrdinalIgnoreCase))
+                if (!purgeData && (name.Equals("user-data.json", StringComparison.OrdinalIgnoreCase) ||
+                                  name.Equals("config.json", StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }

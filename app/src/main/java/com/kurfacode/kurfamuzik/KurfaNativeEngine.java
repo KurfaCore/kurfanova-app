@@ -42,9 +42,11 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -120,6 +122,8 @@ final class KurfaNativeEngine {
     private static final long PO_TOKEN_TTL_MS = 30L * 60L * 1000L;
     private static final long MAX_ADAPTIVE_CHUNK_BYTES = 512L * 1024L;
     private static final long MAX_PROGRESSIVE_CHUNK_BYTES = 2L * 1024L * 1024L;
+    private static final long MAX_SABR_RESPONSE_BYTES = 128L * 1024L * 1024L;
+    private static final long MAX_MEDIA_DOWNLOAD_BYTES = 1024L * 1024L * 1024L;
     private static final long HEAD_PROBE_END_BYTE = 1023L;
     private static final long TAIL_PROBE_START_BYTE = 1_048_576L;
     private static final long TAIL_PROBE_END_BYTE = 1_310_719L;
@@ -265,11 +269,21 @@ final class KurfaNativeEngine {
             this.lastModified = lastModified;
         }
     }
-    private static final ExecutorService PROXY_EXECUTOR = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "KurfaLocalProxyWorker");
-        t.setDaemon(true);
-        return t;
-    });
+    /**
+     * Bounded proxy pool. The 127.0.0.1 listener can be reached by other on-device
+     * processes, so it must never create threads without limit; excess connections
+     * are rejected and closed in {@link #runProxyAcceptLoop(ServerSocket)}.
+     */
+    private static final ExecutorService PROXY_EXECUTOR = new ThreadPoolExecutor(
+            4, 10, 60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(16),
+            runnable -> {
+                Thread t = new Thread(runnable, "KurfaLocalProxyWorker");
+                t.setDaemon(true);
+                return t;
+            },
+            new ThreadPoolExecutor.AbortPolicy()
+    );
     private static volatile String cachedVisitorData = null;
     private static volatile long cachedVisitorDataExpiresAt = 0L;
     private static volatile boolean initialized = false;
@@ -364,11 +378,15 @@ final class KurfaNativeEngine {
         if (cached != null && cached.expiresAt > System.currentTimeMillis()) {
             return;
         }
-        PROXY_EXECUTOR.execute(() -> {
-            try {
-                resolveAudioStream(videoId, false, false);
-            } catch (Throwable ignored) {}
-        });
+        try {
+            PROXY_EXECUTOR.execute(() -> {
+                try {
+                    resolveAudioStream(videoId, false, false);
+                } catch (Throwable ignored) {}
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Prefetch is best-effort; dropping it is safer than an unbounded queue.
+        }
     }
 
     static boolean isValidVideoId(String videoId) {
@@ -945,7 +963,7 @@ final class KurfaNativeEngine {
                         return null;
                     }
                     byte[] raw = res.body().bytes();
-                    if (raw.length == 0) {
+                    if (raw.length == 0 || raw.length > MAX_SABR_RESPONSE_BYTES) {
                         ClientHealthTracker.markUnhealthy("SABR");
                         return null;
                     }
@@ -1586,7 +1604,13 @@ final class KurfaNativeEngine {
         while (!serverSocket.isClosed()) {
             try {
                 final Socket client = serverSocket.accept();
-                PROXY_EXECUTOR.execute(() -> handleProxyClient(client));
+                try {
+                    PROXY_EXECUTOR.execute(() -> handleProxyClient(client));
+                } catch (RejectedExecutionException rejected) {
+                    try {
+                        client.close();
+                    } catch (IOException ignored) {}
+                }
             } catch (IOException e) {
                 if (serverSocket.isClosed()) {
                     break;
@@ -2568,6 +2592,9 @@ final class KurfaNativeEngine {
             DownloadProgressListener listener
     ) throws IOException {
         if (media == null || out == null) throw new IOException("Invalid media");
+        if (media.contentLength > MAX_MEDIA_DOWNLOAD_BYTES) {
+            throw new IOException("Media exceeds maximum download size");
+        }
         long chunkCap = resolveChunkCap(media);
         long totalBytes = media.contentLength;
         long offset = 0L;
@@ -2610,9 +2637,12 @@ final class KurfaNativeEngine {
                 long readChunk = 0L;
                 int n;
                 while ((n = in.read(buf)) != -1) {
-                    out.write(buf, 0, n);
                     offset += n;
                     readChunk += n;
+                    if (offset > MAX_MEDIA_DOWNLOAD_BYTES) {
+                        throw new IOException("Media exceeds maximum download size");
+                    }
+                    out.write(buf, 0, n);
                     long now = System.currentTimeMillis();
                     if (listener != null && now - lastNotify >= 150L) {
                         lastNotify = now;
