@@ -8,7 +8,9 @@ import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
@@ -16,10 +18,15 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.text.TextUtils;
@@ -44,7 +51,10 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.webkit.WebViewCompat;
@@ -58,6 +68,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
@@ -208,6 +219,36 @@ public class MainActivity extends Activity {
     );
     private PowerManager.WakeLock playbackWakeLock;
 
+    // ---- Offline / cold-start resilience (cached shell + auto-retry) ----
+    // Bridge allowlist (TRUSTED_BRIDGE_HOSTS) deliberately unchanged: cached shell is
+    // still served from the same trusted https origins, so isTrustedBridgeOrigin() keeps
+    // gating the privileged bridge identically online and offline.
+    private static final String PREF_HAS_LOADED_SHELL = "has_loaded_app_shell";
+    private static final String PREF_LAST_SUCCESS_URL = "last_success_url";
+    private static final String PREF_LAST_SUCCESS_AT = "last_success_at";
+    private static final String GOOGLE_FONTS_CSS_HOST = "fonts.googleapis.com";
+    private static final String GOOGLE_FONTS_FILE_HOST = "fonts.gstatic.com";
+    private static final String BUNDLED_FONTS_CSS_ASSET = "fonts/google-fonts-bundled.css";
+    private static final String BUNDLED_FONTS_ASSET_PREFIX = "fonts/";
+
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private boolean hasLoadedAppShell = false;
+    private String lastSuccessfulUrl = TARGET_URL;
+    private boolean pageLoadedInCurrentProcess = false;
+    private boolean isShowingCachedShell = false;
+    private boolean isShowingErrorPage = false;
+    private boolean pendingRetryOnReconnect = false;
+    private boolean attemptedOfflineCacheLoad = false;
+    private boolean isOfflineBannerVisible = false;
+    private long lastRetryAttemptAt = 0L;
+    private boolean pendingLibraryOpenAfterCacheLoad = false;
+    private LinearLayout offlineBanner;
+    private TextView offlineBannerText;
+    private Button offlineBannerRetryButton;
+
     private static final class PendingDownload {
         final String url;
         final String userAgent;
@@ -225,17 +266,12 @@ public class MainActivity extends Activity {
     private final class KurfaAndroidBridge {
         @JavascriptInterface
         public void retryLoad() {
-            runOnUiThread(() -> {
-                if (webView != null) {
-                    triedFallbackUrl = false;
-                    activeWebOrigin = "https://kurfanova.github.io";
-                    String target = isHttpUrl(lastFailedUrl) ? lastFailedUrl : TARGET_URL;
-                    if (target.contains("kurfanova.kurfa.workers.dev")) {
-                        target = TARGET_URL;
-                    }
-                    webView.loadUrl(target);
-                }
-            });
+            runOnUiThread(MainActivity.this::retryLoadInternal);
+        }
+
+        @JavascriptInterface
+        public void openLibraryOffline() {
+            runOnUiThread(MainActivity.this::navigateToLibraryOffline);
         }
 
         @JavascriptInterface
@@ -875,7 +911,12 @@ public class MainActivity extends Activity {
             );
         }
 
-        webView.loadUrl(TARGET_URL);
+        // Offline cold start: restore "previously cached" marker before first load so
+        // onReceivedError can decide between cached shell + small banner vs error page.
+        loadPersistedOfflineState();
+        createOfflineBanner();
+        registerNetworkCallback();
+        loadInitialUrl();
         if (Build.VERSION.SDK_INT >= 33) {
             try {
                 if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -912,6 +953,315 @@ public class MainActivity extends Activity {
         settings.setLoadWithOverviewMode(true);
         settings.setSupportZoom(false);
         settings.setBuiltInZoomControls(false);
+    }
+
+    // ------------------------------------------------------------------
+    // Offline / connectivity helpers (cold-start cached shell + auto-retry)
+    // ------------------------------------------------------------------
+    private boolean isNetworkAvailable() {
+        try {
+            if (connectivityManager == null) {
+                connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            }
+            if (connectivityManager == null) return false;
+            Network active = connectivityManager.getActiveNetwork();
+            if (active == null) return false;
+            NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(active);
+            if (caps == null) return false;
+            boolean hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            boolean validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            return hasInternet && validated;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void loadPersistedOfflineState() {
+        try {
+            SharedPreferences prefs = getSharedPreferences("kurfa_prefs", MODE_PRIVATE);
+            hasLoadedAppShell = prefs.getBoolean(PREF_HAS_LOADED_SHELL, false);
+            String stored = prefs.getString(PREF_LAST_SUCCESS_URL, TARGET_URL);
+            if (stored != null && isHttpUrl(stored)) {
+                lastSuccessfulUrl = stored;
+            } else {
+                lastSuccessfulUrl = TARGET_URL;
+            }
+        } catch (Throwable ignored) {
+            hasLoadedAppShell = false;
+            lastSuccessfulUrl = TARGET_URL;
+        }
+    }
+
+    private void persistSuccessfulLoad(String url) {
+        if (url == null || !isHttpUrl(url)) return;
+        Uri parsed = Uri.parse(url);
+        String host = parsed.getHost();
+        if (host == null) return;
+        if (!TRUSTED_BRIDGE_HOSTS.contains(host.toLowerCase(Locale.ROOT))) return;
+        hasLoadedAppShell = true;
+        lastSuccessfulUrl = url;
+        try {
+            getSharedPreferences("kurfa_prefs", MODE_PRIVATE).edit()
+                    .putBoolean(PREF_HAS_LOADED_SHELL, true)
+                    .putString(PREF_LAST_SUCCESS_URL, url)
+                    .putLong(PREF_LAST_SUCCESS_AT, System.currentTimeMillis())
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private void registerNetworkCallback() {
+        try {
+            if (connectivityManager == null) {
+                connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            }
+            if (connectivityManager == null || networkCallback != null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) {
+                    mainHandler.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        boolean shouldRetry = pendingRetryOnReconnect || isShowingCachedShell || isShowingErrorPage || isOfflineBannerVisible;
+                        if (!shouldRetry || webView == null) return;
+                        long now = System.currentTimeMillis();
+                        if (now - lastRetryAttemptAt < 2500L) return;
+                        lastRetryAttemptAt = now;
+                        retryLoadInternal();
+                    });
+                }
+                @Override public void onLost(Network network) {
+                    mainHandler.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        pendingRetryOnReconnect = true;
+                        if (hasLoadedAppShell && webView != null && pageLoadedInCurrentProcess) {
+                            isShowingCachedShell = true;
+                            showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+                        }
+                    });
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterNetworkCallback() {
+        try {
+            if (connectivityManager != null && networkCallback != null) {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (Throwable ignored) {}
+        networkCallback = null;
+    }
+
+    private void retryLoadInternal() {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        try { webView.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT); } catch (Throwable ignored) {}
+        triedFallbackUrl = false;
+        attemptedOfflineCacheLoad = false;
+        activeWebOrigin = "https://kurfanova.github.io";
+        String urlToLoad = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
+        if (urlToLoad.contains("kurfanova.kurfa.workers.dev")) {
+            urlToLoad = TARGET_URL;
+        }
+        lastFailedUrl = urlToLoad;
+        isShowingErrorPage = false;
+        pendingRetryOnReconnect = false;
+        lastRetryAttemptAt = System.currentTimeMillis();
+        hideOfflineBanner();
+        if (isShowingCachedShell) {
+            isShowingCachedShell = false;
+        }
+        webView.loadUrl(urlToLoad);
+    }
+
+    private void loadInitialUrl() {
+        if (webView == null) return;
+        boolean online = isNetworkAvailable();
+        if (!online && hasLoadedAppShell) {
+            try { webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
+            isShowingCachedShell = true;
+            pendingRetryOnReconnect = true;
+            showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+            String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
+            webView.loadUrl(cachedUrl);
+            return;
+        }
+        if (!online && !hasLoadedAppShell) {
+            pendingRetryOnReconnect = true;
+        }
+        webView.loadUrl(TARGET_URL);
+    }
+
+    private void openLibraryInLoadedShell() {
+        if (webView == null) return;
+        webView.evaluateJavascript("(function(){try{if(typeof window.switchTab==='function'){window.switchTab('kutuphanem');return;}}catch(e){}try{var b=document.querySelector('[data-tab=\"kutuphanem\"]');if(b)b.click();}catch(e){}})();", null);
+    }
+
+    private void navigateToLibraryOffline() {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        if (pageLoadedInCurrentProcess) {
+            openLibraryInLoadedShell();
+            showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+            return;
+        }
+        pendingLibraryOpenAfterCacheLoad = true;
+        if (!isNetworkAvailable()) {
+            pendingRetryOnReconnect = true;
+            isShowingCachedShell = true;
+            hideCustomView();
+            try { webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
+            showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+            if (!attemptedOfflineCacheLoad) {
+                attemptedOfflineCacheLoad = true;
+                String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
+                webView.loadUrl(cachedUrl);
+            }
+            return;
+        }
+        retryLoadInternal();
+        pendingLibraryOpenAfterCacheLoad = true;
+    }
+
+    private int dpToPx(int dp) {
+        float density = getResources().getDisplayMetrics().density;
+        return Math.round(dp * density);
+    }
+
+    private void createOfflineBanner() {
+        if (offlineBanner != null) return;
+        offlineBanner = new LinearLayout(this);
+        offlineBanner.setOrientation(LinearLayout.HORIZONTAL);
+        offlineBanner.setGravity(Gravity.CENTER_VERTICAL);
+        android.graphics.drawable.GradientDrawable drawable = new android.graphics.drawable.GradientDrawable();
+        drawable.setColor(Color.parseColor("#0e121a"));
+        drawable.setStroke(dpToPx(1), Color.parseColor("#2a2f3a"));
+        drawable.setCornerRadius(dpToPx(14));
+        offlineBanner.setBackground(drawable);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            offlineBanner.setElevation(dpToPx(6));
+        }
+        offlineBanner.setPadding(dpToPx(12), dpToPx(8), dpToPx(8), dpToPx(8));
+        offlineBannerText = new TextView(this);
+        offlineBannerText.setText("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.");
+        offlineBannerText.setTextColor(Color.parseColor("#f3f4f6"));
+        offlineBannerText.setTextSize(12);
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textParams.setMargins(0, 0, dpToPx(8), 0);
+        offlineBannerText.setLayoutParams(textParams);
+        offlineBannerRetryButton = new Button(this);
+        offlineBannerRetryButton.setText("Devam Et");
+        offlineBannerRetryButton.setTextSize(12);
+        offlineBannerRetryButton.setTextColor(Color.WHITE);
+        offlineBannerRetryButton.setBackgroundColor(Color.parseColor("#ff2056"));
+        offlineBannerRetryButton.setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6));
+        offlineBannerRetryButton.setOnClickListener(v -> navigateToLibraryOffline());
+        offlineBanner.addView(offlineBannerText);
+        offlineBanner.addView(offlineBannerRetryButton);
+        FrameLayout.LayoutParams bannerParams = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bannerParams.gravity = Gravity.TOP;
+        bannerParams.setMargins(dpToPx(12), dpToPx(12), dpToPx(12), 0);
+        offlineBanner.setLayoutParams(bannerParams);
+        offlineBanner.setVisibility(View.GONE);
+        rootContainer.addView(offlineBanner);
+    }
+
+    private void showOfflineBanner(String message, boolean showRetry) {
+        if (offlineBanner == null) createOfflineBanner();
+        if (offlineBanner == null) return;
+        if (message != null && offlineBannerText != null) offlineBannerText.setText(message);
+        if (offlineBannerRetryButton != null) offlineBannerRetryButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+        offlineBanner.setVisibility(View.VISIBLE);
+        isOfflineBannerVisible = true;
+    }
+
+    private void hideOfflineBanner() {
+        if (offlineBanner != null) offlineBanner.setVisibility(View.GONE);
+        isOfflineBannerVisible = false;
+    }
+
+    private boolean isRecoverableNetworkError(WebResourceError error) {
+        if (error == null) return true;
+        int code = error.getErrorCode();
+        if (code == WebViewClient.ERROR_UNKNOWN || code == WebViewClient.ERROR_HOST_LOOKUP
+                || code == WebViewClient.ERROR_CONNECT || code == WebViewClient.ERROR_IO
+                || code == WebViewClient.ERROR_TIMEOUT || code == WebViewClient.ERROR_TOO_MANY_REQUESTS) {
+            return true;
+        }
+        try {
+            String desc = error.getDescription() != null ? error.getDescription().toString() : "";
+            if (desc != null) {
+                String lower = desc.toLowerCase(Locale.ROOT);
+                if (lower.contains("disconnected") || lower.contains("name not resolved")
+                        || lower.contains("connection reset") || lower.contains("connection refused")
+                        || lower.contains("timeout") || lower.contains("unreachable") || lower.contains("offline")
+                        || lower.contains("err_internet_disconnected") || lower.contains("err_name_not_resolved")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    // ------------------------------------------------------------------
+    // Offline font fallback: serve Google Fonts from bundled APK assets.
+    // The web layer loads Plus Jakarta Sans + Material Symbols Outlined from
+    // fonts.googleapis.com / fonts.gstatic.com. Those hosts are not covered by
+    // the PWA Service Worker (googleapis.com is bypassed), so without this the
+    // cached shell would render icons as ligature text ("fa", "alt", ...) and
+    // text in a fallback sans. Bundled assets under app/src/main/assets/fonts/
+    // are the exact Google woff2 files; interception is by remote basename, so
+    // online still renders the same glyphs, offline uses the local copies.
+    // The CSS asset is the concatenation of the Plus Jakarta Sans (400-800)
+    // and Material Symbols Outlined (FILL) Google CSS, hence every
+    // fonts.gstatic.com URL it references exists in assets.
+    // Bridge gating is untouched: font hosts are unrelated to
+    // TRUSTED_BRIDGE_HOSTS / IN_APP_HOSTS / isTrustedBridgeOrigin().
+    // ------------------------------------------------------------------
+    private boolean isGoogleFontsRequest(Uri uri) {
+        if (uri == null) return false;
+        String host = uri.getHost();
+        if (host == null) return false;
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        if (GOOGLE_FONTS_CSS_HOST.equals(lowerHost)) {
+            return true;
+        }
+        if (GOOGLE_FONTS_FILE_HOST.equals(lowerHost)) {
+            String path = uri.getPath();
+            return path != null && path.toLowerCase(Locale.ROOT).endsWith(".woff2");
+        }
+        return false;
+    }
+
+    private WebResourceResponse handleGoogleFontsIntercept(Uri uri) {
+        if (uri == null) return null;
+        String host = uri.getHost();
+        if (host == null) return null;
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        try {
+            if (GOOGLE_FONTS_CSS_HOST.equals(lowerHost)) {
+                InputStream is = getAssets().open(BUNDLED_FONTS_CSS_ASSET);
+                Map<String, String> headers = new HashMap<>();
+                headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                return new WebResourceResponse("text/css", "UTF-8", 200, "OK", headers, is);
+            }
+            if (GOOGLE_FONTS_FILE_HOST.equals(lowerHost)) {
+                String path = uri.getPath();
+                if (path == null) return null;
+                String filename = path.substring(path.lastIndexOf('/') + 1);
+                if (filename.isEmpty()) return null;
+                if (!filename.matches("[A-Za-z0-9._-]+\\.woff2")) return null;
+                try {
+                    InputStream is = getAssets().open(BUNDLED_FONTS_ASSET_PREFIX + filename);
+                    Map<String, String> headers = new HashMap<>();
+                    headers.put("Cache-Control", "public, max-age=31536000, immutable");
+                    headers.put("Access-Control-Allow-Origin", "*");
+                    return new WebResourceResponse("font/woff2", null, 200, "OK", headers, is);
+                } catch (IOException notInBundle) {
+                    return null;
+                }
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+        return null;
     }
 
     private static boolean isHttpUrl(String url) {
@@ -1018,15 +1368,12 @@ public class MainActivity extends Activity {
         String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
 
         if ("kurfanova".equals(scheme) && "retry".equalsIgnoreCase(uri.getHost())) {
-            triedFallbackUrl = false;
-            activeWebOrigin = "https://kurfanova.github.io";
-            String target = isHttpUrl(lastFailedUrl) ? lastFailedUrl : TARGET_URL;
-            if (target.contains("kurfanova.kurfa.workers.dev")) {
-                target = TARGET_URL;
-            }
-            if (webView != null) {
-                webView.loadUrl(target);
-            }
+            retryLoadInternal();
+            return true;
+        }
+
+        if ("kurfanova".equals(scheme) && "open-library".equalsIgnoreCase(uri.getHost())) {
+            navigateToLibraryOffline();
             return true;
         }
 
@@ -1423,6 +1770,9 @@ public class MainActivity extends Activity {
     }
 
     private void showOfflineErrorPage(WebView view, int errorCode, String description) {
+        isShowingErrorPage = true;
+        isShowingCachedShell = false;
+        boolean hasShell = hasLoadedAppShell;
         String safeCode = escapeHtml(buildErrorSummary(errorCode, description));
         String html = "<!DOCTYPE html>"
                 + "<html lang=\"tr\">"
@@ -1441,6 +1791,8 @@ public class MainActivity extends Activity {
                 + ".err-code{display:inline-block;padding:5px 10px;border-radius:99px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-family:monospace;font-size:11px;color:#9ca3af;margin-bottom:22px}"
                 + ".btn{width:100%;height:48px;border:none;border-radius:14px;background:#ff2056;color:#ffffff;font-size:15px;font-weight:700;cursor:pointer;letter-spacing:0.01em}"
                 + ".btn:active{opacity:0.88;transform:scale(0.98)}"
+                + ".btn-secondary{width:100%;height:48px;margin-top:10px;border-radius:14px;background:transparent;color:#f3f4f6;font-size:15px;font-weight:700;cursor:pointer;letter-spacing:0.01em;border:1px solid rgba(255,255,255,0.18)}"
+                + ".btn-secondary:active{opacity:0.88;transform:scale(0.98)}"
                 + "</style>"
                 + "</head>"
                 + "<body>"
@@ -1458,9 +1810,10 @@ public class MainActivity extends Activity {
                 + "</svg>"
                 + "</div>"
                 + "<h1>Ba\u011flant\u0131 Kurulamad\u0131</h1>"
-                + "<p>\u0130nternet ba\u011flant\u0131n\u0131z kesilmi\u015f veya Kurfanova sunucusuna \u015fu anda ula\u015f\u0131lam\u0131yor. Ba\u011flant\u0131n\u0131z\u0131 kontrol edip tekrar deneyin.</p>"
+                + "<p>K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.</p>"
                 + "<div class=\"err-code\">" + safeCode + "</div>"
                 + "<button type=\"button\" class=\"btn\" onclick=\"retryConnection()\">Tekrar Dene</button>"
+                + (hasShell ? "<button type=\"button\" class=\"btn-secondary\" onclick=\"openLibraryConnection()\">K\u00fct\u00fcphaneye d\u00f6n</button>" : "")
                 + "</div>"
                 + "</div>"
                 + "<script>"
@@ -1469,6 +1822,15 @@ public class MainActivity extends Activity {
                 + "window.KurfaAndroidBridge.retryLoad();"
                 + "}else{"
                 + "window.location.href='kurfanova://retry';"
+                + "}"
+                + "}"
+                + "function openLibraryConnection(){"
+                + "if(window.KurfaAndroidBridge&&typeof window.KurfaAndroidBridge.openLibraryOffline==='function'){"
+                + "window.KurfaAndroidBridge.openLibraryOffline();"
+                + "}else if(window.KurfaAndroid&&typeof window.KurfaAndroid.openLibraryOffline==='function'){"
+                + "window.KurfaAndroid.openLibraryOffline();"
+                + "}else{"
+                + "window.location.href='kurfanova://open-library';"
                 + "}"
                 + "}"
                 + "</script>"
@@ -1634,14 +1996,46 @@ public class MainActivity extends Activity {
         @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
-            if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+            if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) return;
+            Uri parsed = Uri.parse(url);
+            String host = parsed.getHost();
+            if (host == null || !TRUSTED_BRIDGE_HOSTS.contains(host.toLowerCase(Locale.ROOT))) {
                 currentPageUrl = url;
+                return;
+            }
+            // Trusted app shell committed (live or from WebView/Service-Worker cache).
+            currentPageUrl = url;
+            pageLoadedInCurrentProcess = true;
+            attemptedOfflineCacheLoad = false;
+            persistSuccessfulLoad(url);
+            if (isNetworkAvailable()) {
+                try { view.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT); } catch (Throwable ignored) {}
+                isShowingCachedShell = false;
+                isShowingErrorPage = false;
+                pendingRetryOnReconnect = false;
+                hideOfflineBanner();
+            } else {
+                isShowingCachedShell = true;
+                isShowingErrorPage = false;
+                pendingRetryOnReconnect = true;
+                showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+            }
+            if (pendingLibraryOpenAfterCacheLoad) {
+                pendingLibraryOpenAfterCacheLoad = false;
+                openLibraryInLoadedShell();
+                if (!isNetworkAvailable()) {
+                    showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+                }
             }
         }
 
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             if (request != null && request.getUrl() != null) {
+                if (isGoogleFontsRequest(request.getUrl())) {
+                    WebResourceResponse fontsResponse = handleGoogleFontsIntercept(request.getUrl());
+                    if (fontsResponse != null) return fontsResponse;
+                }
                 String localMediaId = extractLocalAudioMediaId(request.getUrl());
                 if (localMediaId != null) {
                     return handleLocalDeviceAudioIntercept(localMediaId, request.getMethod(), request.getRequestHeaders());
@@ -1674,6 +2068,10 @@ public class MainActivity extends Activity {
         public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
             if (isHttpUrl(url)) {
                 Uri parsed = Uri.parse(url);
+                if (isGoogleFontsRequest(parsed)) {
+                    WebResourceResponse fontsResponse = handleGoogleFontsIntercept(parsed);
+                    if (fontsResponse != null) return fontsResponse;
+                }
                 String localMediaId = extractLocalAudioMediaId(parsed);
                 if (localMediaId != null) {
                     return handleLocalDeviceAudioIntercept(localMediaId, "GET", null);
@@ -1708,16 +2106,70 @@ public class MainActivity extends Activity {
             if ("net::ERR_ABORTED".equalsIgnoreCase(desc)) {
                 return;
             }
-            if (!triedFallbackUrl && urlString.contains("kurfanova.github.io")) {
-                triedFallbackUrl = true;
-                activeWebOrigin = "https://kurfanova.kurfa.workers.dev";
-                lastFailedUrl = FALLBACK_URL;
-                view.loadUrl(FALLBACK_URL);
+            boolean recoverable = isRecoverableNetworkError(error);
+            boolean online = isNetworkAvailable();
+            int code = error != null ? error.getErrorCode() : ERROR_UNKNOWN;
+            if (recoverable && !online) {
+                // Cold-start / mid-session offline: cached shell wins over blocking error.
+                pendingRetryOnReconnect = true;
+                lastFailedUrl = urlString;
+                hideCustomView();
+                if (hasLoadedAppShell) {
+                    // Cache attempt already tried this cycle and still failed with no page:
+                    // cache was evicted, so fall back to the full error page as last resort.
+                    if (!pageLoadedInCurrentProcess && attemptedOfflineCacheLoad) {
+                        showOfflineErrorPage(view, code, desc);
+                        return;
+                    }
+                    isShowingCachedShell = true;
+                    isShowingErrorPage = false;
+                    showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+                    if (!pageLoadedInCurrentProcess && !attemptedOfflineCacheLoad) {
+                        attemptedOfflineCacheLoad = true;
+                        try { view.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
+                        String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
+                        view.loadUrl(cachedUrl);
+                    }
+                    // If a page already loaded in this process, keep it visible: WebView
+                    // retains it behind this callback, so no reload and no error page.
+                    return;
+                }
+                // Never cached (first launch offline): full error page is the only option.
+                showOfflineErrorPage(view, code, desc);
                 return;
+            }
+            if (recoverable && online) {
+                if (!triedFallbackUrl && urlString.contains("kurfanova.github.io")) {
+                    triedFallbackUrl = true;
+                    activeWebOrigin = "https://kurfanova.kurfa.workers.dev";
+                    lastFailedUrl = FALLBACK_URL;
+                    view.loadUrl(FALLBACK_URL);
+                    return;
+                }
+                if (hasLoadedAppShell) {
+                    if (!pageLoadedInCurrentProcess && !attemptedOfflineCacheLoad) {
+                        attemptedOfflineCacheLoad = true;
+                        pendingRetryOnReconnect = true;
+                        isShowingCachedShell = true;
+                        hideCustomView();
+                        try { view.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
+                        String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
+                        view.loadUrl(cachedUrl);
+                        showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+                        return;
+                    }
+                    if (pageLoadedInCurrentProcess) {
+                        pendingRetryOnReconnect = true;
+                        isShowingCachedShell = true;
+                        isShowingErrorPage = false;
+                        hideCustomView();
+                        showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+                        return;
+                    }
+                }
             }
             lastFailedUrl = urlString;
             hideCustomView();
-            int code = error != null ? error.getErrorCode() : ERROR_UNKNOWN;
             showOfflineErrorPage(view, code, desc);
         }
 
@@ -1728,6 +2180,14 @@ public class MainActivity extends Activity {
             }
             if (errorResponse.getStatusCode() >= 500) {
                 String urlString = request.getUrl().toString();
+                if (!isNetworkAvailable()) {
+                    pendingRetryOnReconnect = true;
+                    if (hasLoadedAppShell && pageLoadedInCurrentProcess) {
+                        isShowingCachedShell = true;
+                        showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+                    }
+                    return;
+                }
                 if (!triedFallbackUrl && urlString.contains("kurfanova.github.io")) {
                     triedFallbackUrl = true;
                     activeWebOrigin = "https://kurfanova.kurfa.workers.dev";
@@ -1789,6 +2249,14 @@ public class MainActivity extends Activity {
             webView.onResume();
             webView.resumeTimers();
         }
+        if (pendingRetryOnReconnect && isNetworkAvailable()
+                && (isShowingCachedShell || isShowingErrorPage || isOfflineBannerVisible)) {
+            long now = System.currentTimeMillis();
+            if (now - lastRetryAttemptAt >= 2500L) {
+                lastRetryAttemptAt = now;
+                retryLoadInternal();
+            }
+        }
         // Screen unlocked / app reopened: JS timers may have been frozen while locked, so push the
         // authoritative ExoPlayer state (playing, buffering, currentTime, duration) back to the UI.
         if (KurfaPlaybackService.isNativeExoActive()) {
@@ -1848,6 +2316,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        unregisterNetworkCallback();
         updatePlaybackWakeLock(false);
         KurfaPlaybackService.stopService(this);
         nativeExecutor.shutdownNow();
