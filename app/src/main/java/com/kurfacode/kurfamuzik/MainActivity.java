@@ -1172,7 +1172,14 @@ public class MainActivity extends Activity {
         if (offlineBannerRetryButton != null) offlineBannerRetryButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
         offlineBanner.setVisibility(View.VISIBLE);
         isOfflineBannerVisible = true;
+        offlineBanner.removeCallbacks(hideOfflineBannerRunnable);
+        offlineBanner.postDelayed(hideOfflineBannerRunnable, 4000);
     }
+
+    private final Runnable hideOfflineBannerRunnable = () -> {
+        if (offlineBanner != null) offlineBanner.setVisibility(View.GONE);
+        isOfflineBannerVisible = false;
+    };
 
     private void hideOfflineBanner() {
         if (offlineBanner != null) offlineBanner.setVisibility(View.GONE);
