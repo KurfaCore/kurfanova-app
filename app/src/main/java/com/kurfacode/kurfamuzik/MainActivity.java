@@ -1111,11 +1111,12 @@ public class MainActivity extends Activity {
             hideCustomView();
             try { webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
             showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
-            if (!attemptedOfflineCacheLoad) {
-                attemptedOfflineCacheLoad = true;
-                String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
-                webView.loadUrl(cachedUrl);
-            }
+            // Always retry the cached shell on an explicit tap (previous attempt may
+            // have been a stale/evicted cache or an aborted load).
+            attemptedOfflineCacheLoad = true;
+            String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
+            if (!cachedUrl.contains("/kutuphane")) cachedUrl = cachedUrl.replaceAll("/$", "") + "/kutuphane";
+            webView.loadUrl(cachedUrl);
             return;
         }
         retryLoadInternal();
@@ -1168,6 +1169,12 @@ public class MainActivity extends Activity {
     private void showOfflineBanner(String message, boolean showRetry) {
         if (offlineBanner == null) createOfflineBanner();
         if (offlineBanner == null) return;
+        // Single warning only: when the web shell is on screen it shows its own
+        // offline banner, so the native banner would stack on top of it.
+        if (pageLoadedInCurrentProcess) {
+            hideOfflineBanner();
+            return;
+        }
         if (message != null && offlineBannerText != null) offlineBannerText.setText(message);
         if (offlineBannerRetryButton != null) offlineBannerRetryButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
         offlineBanner.setVisibility(View.VISIBLE);
