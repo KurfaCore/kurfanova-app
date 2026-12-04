@@ -1126,7 +1126,7 @@ public class MainActivity extends Activity {
         if (webView == null || isFinishing() || isDestroyed()) return;
         if (pageLoadedInCurrentProcess) {
             openLibraryInLoadedShell();
-            showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+            hideOfflineBanner();
             return;
         }
         pendingLibraryOpenAfterCacheLoad = true;
@@ -2240,14 +2240,12 @@ private void applyBackdropBlur(boolean show) {
                 isShowingCachedShell = true;
                 isShowingErrorPage = false;
                 pendingRetryOnReconnect = true;
-                showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+                hideOfflineBanner();
             }
             if (pendingLibraryOpenAfterCacheLoad) {
                 pendingLibraryOpenAfterCacheLoad = false;
                 openLibraryInLoadedShell();
-                if (!isNetworkAvailable()) {
-                    showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
-                }
+                hideOfflineBanner();
             }
         }
 
