@@ -262,6 +262,8 @@ public class MainActivity extends Activity {
     private boolean isOfflineBannerVisible = false;
     private long lastRetryAttemptAt = 0L;
     private boolean pendingLibraryOpenAfterCacheLoad = false;
+    private int offlineLibraryOpenAttempts = 0;
+    private static final int OFFLINE_LIBRARY_OPEN_MAX_ATTEMPTS = 8;
     private LinearLayout offlineBanner;
     private TextView offlineBannerText;
     private Button offlineBannerRetryButton;
@@ -1126,15 +1128,36 @@ public class MainActivity extends Activity {
     }
 
     private void openLibraryInLoadedShell() {
-        if (webView == null) return;
-        webView.evaluateJavascript("(function(){try{if(typeof window.switchTab==='function'){window.switchTab('kutuphanem');return;}}catch(e){}try{var b=document.querySelector('[data-tab=\"kutuphanem\"]');if(b)b.click();}catch(e){}})();", null);
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        // Fire-and-forget used to hide the banner even when switchTab was missing
+        // (stale cached index.html / missing app.min.js), leaving the user on a dead
+        // shell with no tap target. The call now reports whether the Library really
+        // opened and the banner is only dismissed on success.
+        final String js = "(function(){try{if(typeof window.switchTab==='function'){window.switchTab('kutuphanem');return 'ok';}}catch(e){}try{var b=document.querySelector('[data-tab=\"kutuphanem\"]');if(b){b.click();return 'ok';}}catch(e){}return 'missing';})();";
+        webView.evaluateJavascript(js, value -> {
+            String result = value == null ? "" : value.replace("\"", "").trim();
+            if ("ok".equals(result)) {
+                offlineLibraryOpenAttempts = 0;
+                hideOfflineBanner();
+                return;
+            }
+            // The deferred bundle may still be evaluating; retry briefly. On final
+            // failure the banner stays visible so tap and the 15s auto-continue keep
+            // working instead of leaving a blank screen behind a vanished orb.
+            if (offlineLibraryOpenAttempts < OFFLINE_LIBRARY_OPEN_MAX_ATTEMPTS) {
+                offlineLibraryOpenAttempts++;
+                offlineHandler.postDelayed(this::openLibraryInLoadedShell, 400L);
+            }
+        });
     }
 
     private void navigateToLibraryOffline() {
         if (webView == null || isFinishing() || isDestroyed()) return;
+        offlineLibraryOpenAttempts = 0;
         if (pageLoadedInCurrentProcess) {
+            // The banner is dismissed by openLibraryInLoadedShell() only after the
+            // Library tab is confirmed open, so a broken shell keeps a tap target.
             openLibraryInLoadedShell();
-            hideOfflineBanner();
             return;
         }
         pendingLibraryOpenAfterCacheLoad = true;
@@ -1144,10 +1167,11 @@ public class MainActivity extends Activity {
             hideCustomView();
             try { webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
             showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
-            // Do NOT pre-set attemptedOfflineCacheLoad here: onReceivedError
-            // uses it to allow one plain-URL cached-shell retry. Pre-setting
-            // it sent the first tap straight to showOfflineErrorPage().
-            // Also load the cached shell URL itself, not "/kutuphane" (404).
+            // Every user-initiated attempt gets one fresh cached-shell retry. Clearing
+            // the flag here prevents a stale true value from an earlier cycle from
+            // sending the tap straight to the error page (which hid the banner again
+            // and produced the orb flash on every retry).
+            attemptedOfflineCacheLoad = false;
             String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
             webView.loadUrl(cachedUrl);
             return;
@@ -2252,16 +2276,26 @@ private void applyBackdropBlur(boolean show) {
                 isShowingErrorPage = false;
                 pendingRetryOnReconnect = false;
                 hideOfflineBanner();
+                if (pendingLibraryOpenAfterCacheLoad) {
+                    pendingLibraryOpenAfterCacheLoad = false;
+                    offlineLibraryOpenAttempts = 0;
+                    openLibraryInLoadedShell();
+                }
             } else {
                 isShowingCachedShell = true;
                 isShowingErrorPage = false;
                 pendingRetryOnReconnect = true;
-                hideOfflineBanner();
-            }
-            if (pendingLibraryOpenAfterCacheLoad) {
-                pendingLibraryOpenAfterCacheLoad = false;
-                openLibraryInLoadedShell();
-                hideOfflineBanner();
+                // Offline: the banner must outlive the page commit. Hiding it here made
+                // the orb flash and vanish within a second, which also killed tap-to-
+                // continue and the 15s auto-continue (continueToLibrary requires a
+                // visible banner). It is now dismissed only by openLibraryInLoadedShell()
+                // once the Library tab is confirmed open.
+                if (pendingLibraryOpenAfterCacheLoad) {
+                    pendingLibraryOpenAfterCacheLoad = false;
+                    offlineLibraryOpenAttempts = 0;
+                    showOfflineBanner(null, true);
+                    openLibraryInLoadedShell();
+                }
             }
         }
 
@@ -2351,10 +2385,14 @@ private void applyBackdropBlur(boolean show) {
                 lastFailedUrl = urlString;
                 hideCustomView();
                 if (hasLoadedAppShell) {
-                    // Cache attempt already tried this cycle and still failed with no page:
-                    // cache was evicted, so fall back to the full error page as last resort.
+                    // Cache attempt already tried this cycle and still failed with no page.
+                    // Swapping to the error page used to hide the orb banner, so every
+                    // retry flashed the banner and left the user with no tap target and no
+                    // countdown. Keep the banner as the single offline UI instead: the next
+                    // tap retries the cached shell, and the network callback reloads as soon
+                    // as connectivity returns.
                     if (!pageLoadedInCurrentProcess && attemptedOfflineCacheLoad) {
-                        showOfflineErrorPage(view, code, desc);
+                        showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
                         return;
                     }
                     isShowingCachedShell = true;
@@ -2728,7 +2766,11 @@ private static class OfflineOrbView extends View {
         long dt = Math.max(0, Math.min(1500, now - lastTick));
         lastTick = now;
         if (!running || doneFired || totalMs <= 0) return;
-        if (hasWindowFocus() && !held) elapsedMs += dt;
+        // Requiring hasWindowFocus() froze the ring whenever a system dialog (for example
+        // the first-launch notification-permission prompt) held focus, so the 15s
+        // auto-continue never fired. Counting while the banner's window is visible keeps
+        // the countdown honest without running it while the app is in the background.
+        if (!held && getWindowVisibility() == View.VISIBLE) elapsedMs += dt;
 
         long remaining = Math.max(0, totalMs - elapsedMs);
         int sec = (int) Math.ceil(remaining / 1000.0);
