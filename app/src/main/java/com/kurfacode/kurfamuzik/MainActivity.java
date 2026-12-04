@@ -31,7 +31,7 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
-import android.animation.DecelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
 import java.util.Random;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
@@ -265,7 +265,6 @@ public class MainActivity extends Activity {
     private LinearLayout offlineBanner;
     private TextView offlineBannerText;
     private Button offlineBannerRetryButton;
-    private boolean isOfflineBannerVisible = false;
     private static final long OFFLINE_AUTO_CONTINUE_MS = 15_000L;
     private OfflineOrbView offlineOrb;
     private View offlineBannerStage;
@@ -1330,6 +1329,53 @@ public void releaseOfflineBanner() {
     offlineHandler.removeCallbacksAndMessages(null);
     if (offlineOrb != null) offlineOrb.stop();
 }
+// ============ 6) Giriş animasyonu, yazı geçişi, blur ============
+private void playBannerEnter() {
+    final float density = getResources().getDisplayMetrics().density;
+    if (offlineBannerStage != null) {
+        offlineBannerStage.animate().cancel();
+        offlineBannerStage.setAlpha(0f);
+        offlineBannerStage.animate().alpha(1f).setDuration(320)
+                .setInterpolator(new DecelerateInterpolator(1.4f)).start();
+    }
+    View[] texts = {offlineBannerTitle, offlineBannerText};
+    for (int i = 0; i < texts.length; i++) {
+        View t = texts[i];
+        if (t == null) continue;
+        t.animate().cancel();
+        t.setAlpha(0f);
+        t.setTranslationY(12 * density);
+        t.animate().alpha(1f).translationY(0f).setStartDelay(150 + i * 90L).setDuration(360)
+                .setInterpolator(new DecelerateInterpolator(1.5f)).start();
+    }
+    if (offlineOrb != null) offlineOrb.playEnter(); // yaylanarak büyüme + çizginin çizilmesi
+}
+
+private void swapHint(String newText) {
+    offlineBannerText.animate().cancel();
+    offlineBannerText.animate().alpha(0f).setStartDelay(0).setDuration(140).withEndAction(() -> {
+        offlineBannerText.setText(newText);
+        offlineBannerText.animate().alpha(1f).setDuration(180).start();
+    }).start();
+}
+
+private void applyBackdropBlur(boolean show) {
+    if (rootContainer == null || offlineBanner == null) return;
+    ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+    boolean lowRam = am != null && am.isLowRamDevice();
+    // Gerçek blur: Android 12+ ve düşük RAM'li olmayan cihazlar. Diğerlerinde koyu perde (akıcılık için).
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !lowRam) {
+        RenderEffect blur = show ? RenderEffect.createBlurEffect(20f, 20f, Shader.TileMode.CLAMP) : null;
+        for (int i = 0; i < rootContainer.getChildCount(); i++) {
+            View child = rootContainer.getChildAt(i);
+            if (child != offlineBanner) child.setRenderEffect(blur);
+        }
+        offlineBanner.setBackgroundColor(show ? Color.parseColor("#40000000") : Color.TRANSPARENT);
+    } else {
+        offlineBanner.setBackgroundColor(show ? Color.parseColor("#CC060810") : Color.TRANSPARENT);
+    }
+}
+
 
 
     private void showOfflineBanner(String message, boolean showRetry) {
