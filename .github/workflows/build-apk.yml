@@ -56,7 +56,7 @@ jobs:
         run: |
           VER_CODE=$((GITHUB_RUN_NUMBER + 3))
           if [ "$VER_CODE" -lt 38 ]; then VER_CODE=38; fi
-          VER_NAME="1.3.2"
+          VER_NAME="1.3.3"
           echo "Building release APK versionCode=${VER_CODE} versionName=${VER_NAME}"
           gradle assembleRelease -PappVersionCode="${VER_CODE}" -PappVersionName="${VER_NAME}" --no-daemon --stacktrace
 
@@ -107,7 +107,7 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk dist/Kurfanova-Muzik.apk
           VER_CODE=$((GITHUB_RUN_NUMBER + 3))
           if [ "$VER_CODE" -lt 38 ]; then VER_CODE=38; fi
-          VER_NAME="1.3.2"
+          VER_NAME="1.3.3"
           SHA256=$(sha256sum dist/Kurfanova-Muzik.apk | awk '{print $1}')
           SIZE=$(stat -c%s dist/Kurfanova-Muzik.apk)
           printf '%s  Kurfanova-Muzik.apk\n' "${SHA256}" > dist/SHA256SUMS-android.txt

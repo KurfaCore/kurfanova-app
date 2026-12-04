@@ -1049,15 +1049,17 @@ public class MainActivity extends Activity {
             if (connectivityManager == null || networkCallback != null) return;
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) {
-                    mainHandler.post(() -> {
-                        if (isFinishing() || isDestroyed()) return;
-                        boolean shouldRetry = pendingRetryOnReconnect || isShowingCachedShell || isShowingErrorPage || isOfflineBannerVisible;
-                        if (!shouldRetry || webView == null) return;
-                        long now = System.currentTimeMillis();
-                        if (now - lastRetryAttemptAt < 2500L) return;
-                        lastRetryAttemptAt = now;
-                        retryLoadInternal();
-                    });
+                    mainHandler.post(MainActivity.this::handleNetworkAvailable);
+                }
+                @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    // onAvailable fires before the network is validated, so a retry started there
+                    // can still fail and leave the app on the offline screen. Retry again as soon
+                    // as the system confirms real internet, otherwise the orb stays up while the
+                    // connection is actually usable.
+                    if (caps == null) return;
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return;
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return;
+                    mainHandler.post(MainActivity.this::handleNetworkAvailable);
                 }
                 @Override public void onLost(Network network) {
                     mainHandler.post(() -> {
@@ -1072,6 +1074,16 @@ public class MainActivity extends Activity {
             };
             connectivityManager.registerDefaultNetworkCallback(networkCallback);
         } catch (Throwable ignored) {}
+    }
+
+    private void handleNetworkAvailable() {
+        if (isFinishing() || isDestroyed()) return;
+        boolean shouldRetry = pendingRetryOnReconnect || isShowingCachedShell || isShowingErrorPage || isOfflineBannerVisible;
+        if (!shouldRetry || webView == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastRetryAttemptAt < 2500L) return;
+        lastRetryAttemptAt = now;
+        retryLoadInternal();
     }
 
     private void unregisterNetworkCallback() {
