@@ -1106,8 +1106,11 @@ public class MainActivity extends Activity {
             pendingRetryOnReconnect = true;
             pendingLibraryOpenAfterCacheLoad = true;
             showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+            // Load the actually-cached shell URL ("/", 200). "/kutuphane" is a
+            // 404 on kurfanova.github.io and is never the cached app shell;
+            // the Library tab is opened by openLibraryInLoadedShell() from
+            // onPageFinished, not by the URL path.
             String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
-            if (!cachedUrl.contains("/kutuphane")) cachedUrl = cachedUrl.replaceAll("/$", "") + "/kutuphane";
             webView.loadUrl(cachedUrl);
             return;
         }
@@ -1136,11 +1139,11 @@ public class MainActivity extends Activity {
             hideCustomView();
             try { webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
             showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
-            // Always retry the cached shell on an explicit tap (previous attempt may
-            // have been a stale/evicted cache or an aborted load).
-            attemptedOfflineCacheLoad = true;
+            // Do NOT pre-set attemptedOfflineCacheLoad here: onReceivedError
+            // uses it to allow one plain-URL cached-shell retry. Pre-setting
+            // it sent the first tap straight to showOfflineErrorPage().
+            // Also load the cached shell URL itself, not "/kutuphane" (404).
             String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
-            if (!cachedUrl.contains("/kutuphane")) cachedUrl = cachedUrl.replaceAll("/$", "") + "/kutuphane";
             webView.loadUrl(cachedUrl);
             return;
         }
@@ -1414,7 +1417,8 @@ private void applyBackdropBlur(boolean show) {
                 if (lower.contains("disconnected") || lower.contains("name not resolved")
                         || lower.contains("connection reset") || lower.contains("connection refused")
                         || lower.contains("timeout") || lower.contains("unreachable") || lower.contains("offline")
-                        || lower.contains("err_internet_disconnected") || lower.contains("err_name_not_resolved")) {
+                        || lower.contains("err_internet_disconnected") || lower.contains("err_name_not_resolved")
+                        || lower.contains("err_cache_miss") || lower.contains("cache miss")) {
                     return true;
                 }
             }
@@ -1992,6 +1996,10 @@ private void applyBackdropBlur(boolean show) {
     }
 
     private void showOfflineErrorPage(WebView view, int errorCode, String description) {
+        // The full-screen orb banner must not stay on top of the error page:
+        // it would cover the error page and its buttons forever (the old
+        // small banner auto-hid after 4s, the orb banner never does).
+        hideOfflineBanner();
         isShowingErrorPage = true;
         isShowingCachedShell = false;
         boolean hasShell = hasLoadedAppShell;
