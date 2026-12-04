@@ -16,14 +16,12 @@ import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Bitmap;
-import android.app.ActivityManager;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
-import android.graphics.RenderEffect;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.animation.ValueAnimator;
@@ -263,6 +261,7 @@ public class MainActivity extends Activity {
     private long lastRetryAttemptAt = 0L;
     private boolean pendingLibraryOpenAfterCacheLoad = false;
     private int offlineLibraryOpenAttempts = 0;
+    private boolean shellLibraryOpenFailed = false;
     private static final int OFFLINE_LIBRARY_OPEN_MAX_ATTEMPTS = 8;
     private LinearLayout offlineBanner;
     private TextView offlineBannerText;
@@ -1083,6 +1082,16 @@ public class MainActivity extends Activity {
         long now = System.currentTimeMillis();
         if (now - lastRetryAttemptAt < 2500L) return;
         lastRetryAttemptAt = now;
+        // Connectivity is back and a usable shell is already running: do NOT reload. A reload
+        // felt like an F5 and desynced the player bar from native playback (the audio kept
+        // playing while the freshly reloaded UI showed the track as stopped). Only the offline
+        // state is dropped; the web layer refetches on its own.
+        if (pageLoadedInCurrentProcess && !isShowingErrorPage && !shellLibraryOpenFailed) {
+            pendingRetryOnReconnect = false;
+            isShowingCachedShell = false;
+            hideOfflineBanner();
+            return;
+        }
         retryLoadInternal();
     }
 
@@ -1116,19 +1125,33 @@ public class MainActivity extends Activity {
         webView.loadUrl(urlToLoad);
     }
 
+    private boolean isNetworkCompletelyAbsent() {
+        try {
+            if (connectivityManager == null) {
+                connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            }
+            if (connectivityManager == null) return true;
+            return connectivityManager.getActiveNetwork() == null;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     private void loadInitialUrl() {
         if (webView == null) return;
         boolean online = isNetworkAvailable();
-        if (!online && hasLoadedAppShell) {
+        // Only take the offline path when there is genuinely no network. A network that exists
+        // but is not validated yet (cold start, captive portal) must not raise the orb: that
+        // put the banner on the black loading screen and it vanished again as soon as the
+        // system validated the connection and the page reloaded. If such a load fails,
+        // onReceivedError raises the banner instead.
+        if (!online && isNetworkCompletelyAbsent() && hasLoadedAppShell) {
             try { webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
             isShowingCachedShell = true;
             pendingRetryOnReconnect = true;
-            pendingLibraryOpenAfterCacheLoad = true;
+            // The Library is deliberately NOT opened here: the orb waits for a tap or the 15s
+            // countdown, otherwise it disappeared the moment the cached shell committed.
             showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
-            // Load the actually-cached shell URL ("/", 200). "/kutuphane" is a
-            // 404 on kurfanova.github.io and is never the cached app shell;
-            // the Library tab is opened by openLibraryInLoadedShell() from
-            // onPageFinished, not by the URL path.
             String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
             webView.loadUrl(cachedUrl);
             return;
@@ -1150,6 +1173,7 @@ public class MainActivity extends Activity {
             String result = value == null ? "" : value.replace("\"", "").trim();
             if ("ok".equals(result)) {
                 offlineLibraryOpenAttempts = 0;
+                shellLibraryOpenFailed = false;
                 hideOfflineBanner();
                 return;
             }
@@ -1159,6 +1183,8 @@ public class MainActivity extends Activity {
             if (offlineLibraryOpenAttempts < OFFLINE_LIBRARY_OPEN_MAX_ATTEMPTS) {
                 offlineLibraryOpenAttempts++;
                 offlineHandler.postDelayed(this::openLibraryInLoadedShell, 400L);
+            } else {
+                shellLibraryOpenFailed = true;
             }
         });
     }
@@ -1408,19 +1434,10 @@ private void swapHint(String newText) {
 
 private void applyBackdropBlur(boolean show) {
     if (rootContainer == null || offlineBanner == null) return;
-    ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-    boolean lowRam = am != null && am.isLowRamDevice();
-    // Gerçek blur: Android 12+ ve düşük RAM'li olmayan cihazlar. Diğerlerinde koyu perde (akıcılık için).
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !lowRam) {
-        RenderEffect blur = show ? RenderEffect.createBlurEffect(20f, 20f, Shader.TileMode.CLAMP) : null;
-        for (int i = 0; i < rootContainer.getChildCount(); i++) {
-            View child = rootContainer.getChildAt(i);
-            if (child != offlineBanner) child.setRenderEffect(blur);
-        }
-        offlineBanner.setBackgroundColor(show ? Color.parseColor("#40000000") : Color.TRANSPARENT);
-    } else {
-        offlineBanner.setBackgroundColor(show ? Color.parseColor("#CC060810") : Color.TRANSPARENT);
-    }
+    // The real RenderEffect blur was removed: it re-blurred the whole WebView surface on
+    // every frame of the orb animation, which is what made the banner feel laggy (taps
+    // included). A dim scrim reads the same and costs nothing per frame.
+    offlineBanner.setBackgroundColor(show ? Color.parseColor("#CC060810") : Color.TRANSPARENT);
 }
 
 
@@ -2297,15 +2314,14 @@ private void applyBackdropBlur(boolean show) {
                 isShowingCachedShell = true;
                 isShowingErrorPage = false;
                 pendingRetryOnReconnect = true;
-                // Offline: the banner must outlive the page commit. Hiding it here made
-                // the orb flash and vanish within a second, which also killed tap-to-
-                // continue and the 15s auto-continue (continueToLibrary requires a
-                // visible banner). It is now dismissed only by openLibraryInLoadedShell()
-                // once the Library tab is confirmed open.
+                // Offline: the banner outlives the page commit and is dismissed only when the
+                // Library is confirmed open. A spontaneous load (cold start, cached retry)
+                // keeps the orb up and waits for a tap or the 15s countdown; only a
+                // user-initiated navigation opens the Library by itself.
+                showOfflineBanner(null, true);
                 if (pendingLibraryOpenAfterCacheLoad) {
                     pendingLibraryOpenAfterCacheLoad = false;
                     offlineLibraryOpenAttempts = 0;
-                    showOfflineBanner(null, true);
                     openLibraryInLoadedShell();
                 }
             }
