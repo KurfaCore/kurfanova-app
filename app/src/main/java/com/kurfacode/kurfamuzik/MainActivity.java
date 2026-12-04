@@ -1297,8 +1297,11 @@ private void continueToLibrary(boolean auto) {
 
     offlineNavigating = true;
     offlineBannerRetryButton.setEnabled(false);
+    if (offlineOrb != null) {
+        offlineOrb.stop();
+        if (!auto) offlineOrb.playBurst();
+    }
     if (!auto) offlineBannerRetryButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-    offlineOrb.playBurst();
 
     offlineHandler.postDelayed(() -> {
         if (isFinishing() || isDestroyed()) return;
@@ -2794,8 +2797,9 @@ private static class OfflineOrbView extends View {
             sc += scVel * dtS;
         }
 
-        final float progress = totalMs > 0 ? Math.min(1f, elapsedMs / (float) totalMs) : 0f;
         final long remainingMs = Math.max(0, totalMs - elapsedMs);
+        // Countdown ring drains: starts full, shrink-clears over time
+        final float progress = totalMs > 0 ? Math.min(1f, remainingMs / (float) totalMs) : 0f;
         final float urgent = totalMs > 0 ? clamp01((3000f - remainingMs) / 3000f) : 0f; // son 3 sn: 0 -> 1
         final float loop = (t % 2.4f) / 2.4f;
 
@@ -2840,11 +2844,9 @@ private static class OfflineOrbView extends View {
         // Geri sayım halkası: ince iz + dolan yay (son 3 sn beyazdan pembeye döner)
         float ringR = orbR + 9f * d;
         canvas.drawCircle(cx, cy, ringR, trackP);
-        if (progress > 0f) {
-            progP.setColor(lerpColor(RING_WHITE, PINK, urgent));
-            rect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
-            canvas.drawArc(rect, -90f, 360f * progress, false, progP);
-        }
+        progP.setColor(lerpColor(RING_WHITE, PINK, urgent));
+        rect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
+        canvas.drawArc(rect, -90f, 360f * progress, false, progP);
 
         // Cam orb
         canvas.drawCircle(cx, cy, orbR - 0.5f * d, fillP);
