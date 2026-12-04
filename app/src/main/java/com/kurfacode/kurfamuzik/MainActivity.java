@@ -1023,6 +1023,11 @@ public class MainActivity extends Activity {
         String host = parsed.getHost();
         if (host == null) return;
         if (!TRUSTED_BRIDGE_HOSTS.contains(host.toLowerCase(Locale.ROOT))) return;
+        // Test origin must never become the persisted prod shell
+        if (host.toLowerCase(Locale.ROOT).contains("kurfatest")) return;
+        // Persist only the shell URL (origin + "/"); a 404 deep link such as
+        // /kutuphane must never be recorded as the cached shell.
+        url = parsed.getScheme() + "://" + host + "/";
         hasLoadedAppShell = true;
         lastSuccessfulUrl = url;
         try {
