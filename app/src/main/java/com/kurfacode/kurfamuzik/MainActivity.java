@@ -16,6 +16,23 @@ import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.app.ActivityManager;
+import android.graphics.Canvas;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.RenderEffect;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.animation.ValueAnimator;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.animation.DecelerateInterpolator;
+import java.util.Random;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
 import android.net.ConnectivityManager;
@@ -248,6 +265,15 @@ public class MainActivity extends Activity {
     private LinearLayout offlineBanner;
     private TextView offlineBannerText;
     private Button offlineBannerRetryButton;
+    private boolean isOfflineBannerVisible = false;
+    private static final long OFFLINE_AUTO_CONTINUE_MS = 15_000L;
+    private OfflineOrbView offlineOrb;
+    private View offlineBannerStage;
+    private View offlineBannerTitle;
+    private final Handler offlineHandler = new Handler(Looper.getMainLooper());
+    private boolean offlineNavigating = false;
+    private boolean offlineHintFinal = false;
+    private String offlineHintBase = "Dokun, indirdiğin şarkılara geç";
 
     private static final class PendingDownload {
         final String url;
@@ -1128,43 +1154,183 @@ public class MainActivity extends Activity {
         return Math.round(dp * density);
     }
 
-    private void createOfflineBanner() {
-        if (offlineBanner != null) return;
-        offlineBanner = new LinearLayout(this);
-        offlineBanner.setOrientation(LinearLayout.VERTICAL);
-        offlineBanner.setGravity(Gravity.CENTER_HORIZONTAL);
-        android.graphics.drawable.GradientDrawable drawable = new android.graphics.drawable.GradientDrawable();
-        drawable.setColor(Color.parseColor("#141a2a"));
-        drawable.setStroke(dpToPx(1), Color.parseColor("#3a3f4d"));
-        drawable.setCornerRadius(dpToPx(24));
-        offlineBanner.setBackground(drawable);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            offlineBanner.setElevation(dpToPx(8));
+private void createOfflineBanner() {
+    if (offlineBanner != null || rootContainer == null) return;
+
+    // Tam ekran şeffaf zemin: dokunmayı engeller, görününce arkayı bulanıklaştırır
+    offlineBanner = new LinearLayout(this) {
+        @Override
+        protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            if (changedView != this) return;
+            if (visibility == View.VISIBLE) {
+                offlineNavigating = false;
+                offlineHintFinal = false;
+                if (offlineBannerText != null) {
+                    offlineBannerText.animate().cancel();
+                    offlineBannerText.setText(offlineHintBase);
+                }
+                if (offlineBannerRetryButton != null) offlineBannerRetryButton.setEnabled(true);
+                // Blur'un ilk karedeki yükü animasyonu yemesin diye giriş bir an gecikir
+                applyBackdropBlur(true);
+                postDelayed(() -> {
+                    if (getVisibility() != View.VISIBLE) return;
+                    playBannerEnter();
+                    offlineOrb.start(OFFLINE_AUTO_CONTINUE_MS);
+                }, 70);
+            } else {
+                if (offlineOrb != null) offlineOrb.stop();
+                applyBackdropBlur(false);
+            }
         }
-        offlineBanner.setPadding(dpToPx(20), dpToPx(22), dpToPx(20), dpToPx(18));
-        offlineBannerText = new TextView(this);
-        offlineBannerText.setText("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.");
-        offlineBannerText.setTextColor(Color.parseColor("#f3f4f6"));
-        offlineBannerText.setTextSize(13);
-        offlineBannerText.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        textParams.setMargins(0, dpToPx(8), 0, dpToPx(12));
-        offlineBannerText.setLayoutParams(textParams);
-        offlineBannerRetryButton = new Button(this);
-        offlineBannerRetryButton.setText("Devam Et");
-        offlineBannerRetryButton.setTextSize(14);
-        offlineBannerRetryButton.setTextColor(Color.WHITE);
-        offlineBannerRetryButton.setBackgroundColor(Color.parseColor("#ff2056"));
-        offlineBannerRetryButton.setPadding(dpToPx(34), dpToPx(12), dpToPx(34), dpToPx(12));
-        offlineBannerRetryButton.setOnClickListener(v -> navigateToLibraryOffline());
-        offlineBanner.addView(offlineBannerText);
-        offlineBanner.addView(offlineBannerRetryButton);
-        FrameLayout.LayoutParams bannerParams = new FrameLayout.LayoutParams(dpToPx(300), ViewGroup.LayoutParams.WRAP_CONTENT);
-        bannerParams.gravity = Gravity.CENTER;
-        offlineBanner.setLayoutParams(bannerParams);
-        offlineBanner.setVisibility(View.GONE);
-        rootContainer.addView(offlineBanner);
+    };
+    offlineBanner.setOrientation(LinearLayout.VERTICAL);
+    offlineBanner.setGravity(Gravity.CENTER);
+    offlineBanner.setClickable(true);
+    offlineBanner.setFocusable(true);
+    offlineBanner.setClipChildren(false);
+    offlineBanner.setClipToPadding(false);
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        offlineBanner.setElevation(dpToPx(24));
+        offlineBanner.setOutlineProvider(null);
     }
+    offlineBanner.setOnApplyWindowInsetsListener((v, insets) -> {
+        v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+        return insets;
+    });
+
+    // ---------- Sahne: tek bir view her şeyi çizer (tek saat, tek invalidate) ----------
+    FrameLayout stage = new FrameLayout(this);
+    stage.setClipChildren(false);
+    stage.setClipToPadding(false);
+    offlineBannerStage = stage;
+
+    offlineOrb = new OfflineOrbView(this);
+    offlineOrb.setListener(new OfflineOrbView.Listener() {
+        @Override
+        public void onCountdownTick(long remainingMs) {
+            // Son 2 saniyede ipucu yazısı değişir
+            if (remainingMs <= 2000 && !offlineHintFinal && offlineBannerText != null) {
+                offlineHintFinal = true;
+                swapHint("Kütüphaneye geçiliyor…");
+            }
+        }
+
+        @Override
+        public void onCountdownDone() {
+            continueToLibrary(true); // 15 sn doldu: aynı animasyon + gerçek geçiş
+        }
+    });
+    stage.addView(offlineOrb, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+    // Orb'un üstündeki görünmez dokunma alanı (orijinal offlineBannerRetryButton alanı korundu)
+    offlineBannerRetryButton = new Button(this);
+    offlineBannerRetryButton.setText("");
+    offlineBannerRetryButton.setBackground(null);
+    offlineBannerRetryButton.setMinWidth(0);
+    offlineBannerRetryButton.setMinimumWidth(0);
+    offlineBannerRetryButton.setMinHeight(0);
+    offlineBannerRetryButton.setMinimumHeight(0);
+    offlineBannerRetryButton.setPadding(0, 0, 0, 0);
+    offlineBannerRetryButton.setContentDescription("Kütüphaneye git. 15 saniye içinde otomatik açılır.");
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        offlineBannerRetryButton.setStateListAnimator(null);
+        offlineBannerRetryButton.setElevation(0f);
+    }
+    FrameLayout.LayoutParams btnP = new FrameLayout.LayoutParams(dpToPx(140), dpToPx(140));
+    btnP.gravity = Gravity.CENTER;
+    offlineBannerRetryButton.setLayoutParams(btnP);
+    stage.addView(offlineBannerRetryButton);
+
+    // Basılı tutarken orb yaylanarak küçülür ve geri sayım durur; bırakınca devam eder
+    offlineBannerRetryButton.setOnTouchListener((v, event) -> {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            offlineOrb.setHeld(true);
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            offlineOrb.setHeld(false);
+        }
+        return false;
+    });
+    offlineBannerRetryButton.setOnClickListener(v -> continueToLibrary(false));
+
+    // ---------- Başlık + ipucu ----------
+    TextView title = new TextView(this);
+    title.setText("İnternet yok");
+    title.setTextColor(Color.WHITE);
+    title.setTextSize(22f);
+    title.setTypeface(Typeface.DEFAULT_BOLD);
+    title.setGravity(Gravity.CENTER);
+    LinearLayout.LayoutParams titleP = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    titleP.setMargins(0, -dpToPx(26), 0, dpToPx(6));
+    title.setLayoutParams(titleP);
+    offlineBannerTitle = title;
+
+    offlineBannerText = new TextView(this);
+    offlineBannerText.setText(offlineHintBase);
+    offlineBannerText.setTextColor(Color.parseColor("#A0FFFFFF"));
+    offlineBannerText.setTextSize(14f);
+    offlineBannerText.setGravity(Gravity.CENTER);
+    offlineBannerText.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+    offlineBanner.addView(stage, new LinearLayout.LayoutParams(dpToPx(260), dpToPx(260)));
+    offlineBanner.addView(title);
+    offlineBanner.addView(offlineBannerText);
+
+    offlineBanner.setVisibility(View.GONE);
+    rootContainer.addView(offlineBanner, new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    offlineBanner.bringToFront();
+}
+
+// ============ 4) Geçiş: tıklama da 15 sn otomatik geçiş de buradan geçer ============
+private void continueToLibrary(boolean auto) {
+    if (offlineNavigating) return;
+    if (offlineBanner == null || offlineBanner.getVisibility() != View.VISIBLE) return;
+    if (isFinishing() || isDestroyed()) return;
+
+    offlineNavigating = true;
+    offlineBannerRetryButton.setEnabled(false);
+    if (!auto) offlineBannerRetryButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+    offlineOrb.playBurst();
+
+    offlineHandler.postDelayed(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+            navigateToLibraryOffline();
+        } catch (RuntimeException e) {
+            // Örn. uygulama arka plandayken fragment işlemi: çökmesin, kullanıcı dokunarak tekrar dener
+            Log.w("OfflineBanner", "Kütüphaneye geçiş başarısız", e);
+            offlineNavigating = false;
+            if (offlineBannerRetryButton != null) offlineBannerRetryButton.setEnabled(true);
+        }
+    }, 320);
+
+    offlineHandler.postDelayed(() -> {
+        offlineNavigating = false;
+        if (offlineBannerRetryButton != null) offlineBannerRetryButton.setEnabled(true);
+    }, 1500);
+}
+
+// ============ 5) İsteğe bağlı: ipucunu gerçek şarkı sayısına bağla ============
+// Örnek: updateOfflineInfo(downloadedSongs.size());
+public void updateOfflineInfo(int offlineSongCount) {
+    offlineHintBase = offlineSongCount > 0
+            ? "Dokun, indirdiğin " + offlineSongCount + " şarkıya geç"
+            : "Dokun, kütüphaneye geç";
+    if (offlineBannerText != null && !offlineHintFinal) offlineBannerText.setText(offlineHintBase);
+}
+
+// Activity kapanırken çağır: onDestroy() içine  releaseOfflineBanner();  ekle
+public void releaseOfflineBanner() {
+    offlineHandler.removeCallbacksAndMessages(null);
+    if (offlineOrb != null) offlineOrb.stop();
+}
+
 
     private void showOfflineBanner(String message, boolean showRetry) {
         if (offlineBanner == null) createOfflineBanner();
@@ -1175,8 +1341,6 @@ public class MainActivity extends Activity {
         if (offlineBannerRetryButton != null) offlineBannerRetryButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
         offlineBanner.setVisibility(View.VISIBLE);
         isOfflineBannerVisible = true;
-        offlineBanner.removeCallbacks(hideOfflineBannerRunnable);
-        offlineBanner.postDelayed(hideOfflineBannerRunnable, 4000);
     }
 
     private final Runnable hideOfflineBannerRunnable = () -> {
@@ -2328,6 +2492,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        releaseOfflineBanner();
         unregisterNetworkCallback();
         updatePlaybackWakeLock(false);
         KurfaPlaybackService.stopService(this);
@@ -2348,4 +2513,370 @@ public class MainActivity extends Activity {
         }
         super.onDestroy();
     }
+
+private static class OfflineOrbView extends View {
+    interface Listener {
+        void onCountdownTick(long remainingMs);
+        void onCountdownDone();
+    }
+
+    private static final int PARTICLES = 7;
+    private static final float TWO_PI = (float) (2 * Math.PI);
+    private static final int PINK = 0xFFFF2E63;
+    private static final int RING_WHITE = 0xA6FFFFFF;
+
+    private final float d;
+    private final Paint glowP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fillP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint strokeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint sheenP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint trackP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint progP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint burstP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint arcP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dotP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint slashP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint sparkP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint noteP = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final RectF rect = new RectF();
+    private final Matrix sheenM = new Matrix();
+    private Shader sheenShader;
+    private Bitmap noteBmp;
+
+    private final float[] pAng = new float[PARTICLES];
+    private final float[] pRad = new float[PARTICLES];
+    private final float[] pSpd = new float[PARTICLES];
+    private final float[] pSize = new float[PARTICLES];
+    private final float[] pPhase = new float[PARTICLES];
+    private final float[] noteX = {-30f, 4f, 32f};
+    private final float[] noteSize = {16f, 12f, 14f};
+
+    private float cx, cy, orbR, glowR;
+    private final boolean reduceMotion;
+    private Listener listener;
+
+    // zaman
+    private boolean running = false;
+    private long startUptime, lastFrame, lastTick;
+    // geri sayım
+    private long totalMs = 0, elapsedMs = 0;
+    private boolean held = false, doneFired = false;
+    private int lastSec = -1;
+    // yay (spring) ile ölçek
+    private float sc = 1f, scVel = 0f, scTarget = 1f;
+    // olaylar
+    private long enterAt = -1, burstAt = -1;
+
+    private final Runnable fallbackTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!running) return;
+            tickCountdown();
+            invalidate();
+            postDelayed(this, 1000);
+        }
+    };
+
+    OfflineOrbView(Context c) {
+        super(c);
+        d = c.getResources().getDisplayMetrics().density;
+        setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        // Sistem animasyonları kapalıysa (pil tasarrufu / hareketi azalt) statik çiz
+        reduceMotion = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ValueAnimator.areAnimatorsEnabled();
+        startUptime = lastFrame = lastTick = SystemClock.uptimeMillis();
+
+        glowP.setStyle(Paint.Style.FILL);
+        fillP.setStyle(Paint.Style.FILL);
+        strokeP.setStyle(Paint.Style.STROKE);
+        strokeP.setStrokeWidth(1f * d);
+        sheenP.setStyle(Paint.Style.FILL);
+        trackP.setStyle(Paint.Style.STROKE);
+        trackP.setStrokeWidth(2f * d);
+        trackP.setColor(0x1FFFFFFF);
+        progP.setStyle(Paint.Style.STROKE);
+        progP.setStrokeWidth(2f * d);
+        progP.setStrokeCap(Paint.Cap.ROUND);
+        burstP.setStyle(Paint.Style.STROKE);
+        burstP.setStrokeWidth(2f * d);
+        burstP.setColor(Color.WHITE);
+        arcP.setStyle(Paint.Style.STROKE);
+        arcP.setStrokeCap(Paint.Cap.ROUND);
+        arcP.setColor(Color.WHITE);
+        dotP.setStyle(Paint.Style.FILL);
+        dotP.setColor(Color.WHITE);
+        slashP.setStyle(Paint.Style.STROKE);
+        slashP.setStrokeCap(Paint.Cap.ROUND);
+        slashP.setColor(PINK);
+        sparkP.setStyle(Paint.Style.FILL);
+        sparkP.setColor(Color.WHITE);
+
+        Random r = new Random(11);
+        for (int i = 0; i < PARTICLES; i++) {
+            pAng[i] = r.nextFloat() * TWO_PI;
+            pRad[i] = 1.25f + r.nextFloat() * 0.55f;
+            pSpd[i] = (0.10f + r.nextFloat() * 0.16f) * (i % 2 == 0 ? 1f : -1f);
+            pSize[i] = 1.1f + r.nextFloat() * 1.2f;
+            pPhase[i] = r.nextFloat() * TWO_PI;
+        }
+    }
+
+    void setListener(Listener l) { this.listener = l; }
+
+    void start(long total) {
+        totalMs = total;
+        elapsedMs = 0;
+        doneFired = false;
+        lastSec = -1;
+        held = false;
+        scTarget = 1f;
+        running = true;
+        startUptime = lastFrame = lastTick = SystemClock.uptimeMillis();
+        removeCallbacks(fallbackTick);
+        postDelayed(fallbackTick, 1000);
+        invalidate();
+    }
+
+    void stop() {
+        running = false;
+        removeCallbacks(fallbackTick);
+        burstAt = -1;
+    }
+
+    void playEnter() {
+        enterAt = SystemClock.uptimeMillis();
+        sc = 0.70f;      // küçük başla, yay ile 1'e yaylanarak otur
+        scVel = 0f;
+        scTarget = 1f;
+        invalidate();
+    }
+
+    void playBurst() {
+        burstAt = SystemClock.uptimeMillis();
+        scVel += 2.2f;   // küçük bir "pop"
+        invalidate();
+    }
+
+    void setHeld(boolean h) {
+        held = h;
+        scTarget = h ? 0.92f : 1f;
+        invalidate();
+    }
+
+    // Geri sayım: pencere odağı yoksa (arka plan, üstte dialog) veya basılı tutulurken durur
+    private void tickCountdown() {
+        long now = SystemClock.uptimeMillis();
+        long dt = Math.max(0, Math.min(1500, now - lastTick));
+        lastTick = now;
+        if (!running || doneFired || totalMs <= 0) return;
+        if (hasWindowFocus() && !held) elapsedMs += dt;
+
+        long remaining = Math.max(0, totalMs - elapsedMs);
+        int sec = (int) Math.ceil(remaining / 1000.0);
+        if (sec != lastSec) {
+            lastSec = sec;
+            if (listener != null) post(() -> listener.onCountdownTick(remaining));
+        }
+        if (elapsedMs >= totalMs) {
+            doneFired = true;
+            if (listener != null) post(() -> listener.onCountdownDone());
+        }
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int ow, int oh) {
+        cx = w / 2f;
+        cy = h / 2f;
+        orbR = 66f * d;
+        glowR = 120f * d;
+
+        glowP.setShader(new RadialGradient(cx, cy, glowR,
+                new int[]{0x3DFF2E63, 0x00FF2E63}, null, Shader.TileMode.CLAMP));
+        fillP.setShader(new LinearGradient(0, cy - orbR, 0, cy + orbR,
+                new int[]{0x33FFFFFF, 0x0FFFFFFF}, null, Shader.TileMode.CLAMP));
+        strokeP.setShader(new LinearGradient(cx - orbR, cy - orbR, cx + orbR, cy + orbR,
+                new int[]{0xA0FFFFFF, 0x14FFFFFF, 0x38FFFFFF}, new float[]{0f, 0.6f, 1f}, Shader.TileMode.CLAMP));
+        // Cam üzerinde gezinen parıltı bandı
+        sheenShader = new LinearGradient(0, 0, 2f * orbR, 0,
+                new int[]{0x00FFFFFF, 0x47FFFFFF, 0x00FFFFFF}, new float[]{0.35f, 0.5f, 0.65f}, Shader.TileMode.CLAMP);
+        sheenP.setShader(sheenShader);
+
+        // Nota bir kez bitmap'e çizilir, her karede sadece ölçeklenip çizilir
+        int s = Math.max(1, (int) (40 * d));
+        noteBmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888);
+        Canvas nc = new Canvas(noteBmp);
+        Paint np = new Paint(Paint.ANTI_ALIAS_FLAG);
+        np.setColor(Color.WHITE);
+        np.setStyle(Paint.Style.FILL);
+        RectF o = new RectF();
+        o.set(0.21f * s, 0.57f * s, 0.43f * s, 0.75f * s);
+        nc.drawOval(o, np);
+        o.set(0.53f * s, 0.50f * s, 0.75f * s, 0.68f * s);
+        nc.drawOval(o, np);
+        np.setStyle(Paint.Style.STROKE);
+        np.setStrokeCap(Paint.Cap.ROUND);
+        np.setStrokeWidth(0.08f * s);
+        nc.drawLine(0.40f * s, 0.65f * s, 0.40f * s, 0.28f * s, np);
+        nc.drawLine(0.72f * s, 0.58f * s, 0.72f * s, 0.22f * s, np);
+        np.setStrokeWidth(0.10f * s);
+        nc.drawLine(0.40f * s, 0.28f * s, 0.72f * s, 0.22f * s, np);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        if (orbR <= 0f) return;
+
+        final long now = SystemClock.uptimeMillis();
+        final float dtS = Math.min(0.032f, Math.max(0f, (now - lastFrame) / 1000f));
+        lastFrame = now;
+        tickCountdown();
+
+        final float t = reduceMotion ? 1.2f : (now - startUptime) / 1000f;
+
+        // Yay: kararlı ve hafif yaylanan ölçek
+        if (reduceMotion) {
+            sc = scTarget;
+        } else {
+            float acc = 420f * (scTarget - sc) - 24f * scVel;
+            scVel += acc * dtS;
+            sc += scVel * dtS;
+        }
+
+        final float progress = totalMs > 0 ? Math.min(1f, elapsedMs / (float) totalMs) : 0f;
+        final long remainingMs = Math.max(0, totalMs - elapsedMs);
+        final float urgent = totalMs > 0 ? clamp01((3000f - remainingMs) / 3000f) : 0f; // son 3 sn: 0 -> 1
+        final float loop = (t % 2.4f) / 2.4f;
+
+        // Işıma
+        float glowA = 200f + 45f * (float) Math.sin(loop * TWO_PI) + 20f * urgent;
+        glowP.setAlpha((int) Math.max(0, Math.min(255, glowA)));
+        canvas.drawCircle(cx, cy, glowR, glowP);
+
+        // Yıldız tozu: yavaş dönen, göz kırpan küçük noktalar
+        for (int i = 0; i < PARTICLES; i++) {
+            float ang = pAng[i] + t * pSpd[i];
+            float r = orbR * pRad[i] + (float) Math.sin(t * 0.9f + pPhase[i]) * 3f * d;
+            float tw = 0.5f + 0.5f * (float) Math.sin(t * 1.7f + pPhase[i]);
+            sparkP.setAlpha((int) (40 + 170 * tw * tw));
+            canvas.drawCircle(cx + (float) Math.cos(ang) * r, cy + (float) Math.sin(ang) * r, pSize[i] * d, sparkP);
+        }
+
+        // Süzülen notalar
+        if (noteBmp != null) {
+            for (int n = 0; n < 3; n++) {
+                float period = 3.6f + n * 0.5f;
+                float tt = t - n * 1.1f;
+                if (tt < 0f) continue;
+                float p = (tt / period) % 1f;
+                float fade = p < 0.2f ? p / 0.2f : (p > 0.7f ? (1f - p) / 0.3f : 1f);
+                float scale = 0.6f + 0.4f * Math.min(1f, p * 3f);
+                float x = cx + noteX[n] * d + (float) Math.sin(TWO_PI * (p + n * 0.3f)) * 8f * d;
+                float y = cy + (-52f - 72f * p) * d;
+                float half = noteSize[n] * d * scale / 2f;
+                noteP.setAlpha((int) (217 * fade));
+                rect.set(x - half, y - half, x + half, y + half);
+                canvas.drawBitmap(noteBmp, null, rect, noteP);
+            }
+        }
+
+        // ---- Ölçeklenen grup: halka + cam orb + ikon ----
+        float breath = 1f + 0.025f * (float) Math.sin(loop * TWO_PI);
+        float s = sc * breath;
+        canvas.save();
+        canvas.scale(s, s, cx, cy);
+
+        // Geri sayım halkası: ince iz + dolan yay (son 3 sn beyazdan pembeye döner)
+        float ringR = orbR + 9f * d;
+        canvas.drawCircle(cx, cy, ringR, trackP);
+        if (progress > 0f) {
+            progP.setColor(lerpColor(RING_WHITE, PINK, urgent));
+            rect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
+            canvas.drawArc(rect, -90f, 360f * progress, false, progP);
+        }
+
+        // Cam orb
+        canvas.drawCircle(cx, cy, orbR - 0.5f * d, fillP);
+        canvas.drawCircle(cx, cy, orbR - 0.5f * d, strokeP);
+
+        // Cam üzerinde ara sıra gezinen parıltı (6 sn'de bir)
+        if (!reduceMotion && sheenShader != null) {
+            float phase = (t % 6f) / 6f;
+            if (phase < 0.3f) {
+                float k = phase / 0.3f;
+                k = k * k * (3f - 2f * k);
+                float travel = (-1.3f + 2.6f * k) * orbR;
+                float cos20 = 0.9397f, sin20 = 0.3420f;
+                sheenM.setRotate(20f);
+                sheenM.postTranslate(cx + travel - orbR * cos20, cy - orbR * sin20);
+                sheenShader.setLocalMatrix(sheenM);
+                canvas.drawCircle(cx, cy, orbR - 1f * d, sheenP);
+            }
+        }
+
+        // İkon: üç yay (içten dışa dalga), nokta, pembe çizgi
+        float u = 72f * d;
+        float ix = cx - 0.5f * u;
+        float iy = cy - 0.5f * u;
+        float acx = ix + 0.5f * u;
+        float acy = iy + 0.80f * u;
+        arcP.setStrokeWidth(0.08f * u);
+        float[] radii = {0.18f * u, 0.34f * u, 0.46f * u};
+        for (int i = 0; i < 3; i++) {
+            float sn = (float) Math.sin(TWO_PI * (loop - i * 0.10f));
+            float peak = sn > 0f ? sn * sn : 0f;
+            arcP.setAlpha((int) (255 * (0.35f + 0.65f * peak)));
+            float r = radii[i];
+            rect.set(acx - r, acy - r, acx + r, acy + r);
+            canvas.drawArc(rect, -135f, 90f, false, arcP);
+        }
+        canvas.drawCircle(acx, acy, 0.05f * u, dotP);
+
+        float slash = 1f;
+        if (!reduceMotion && enterAt >= 0) {
+            float p = clamp01(((now - enterAt) / 1000f - 0.26f) / 0.56f);
+            slash = 1f - (1f - p) * (1f - p) * (1f - p);
+        }
+        if (slash > 0f) {
+            slashP.setStrokeWidth(0.09f * u);
+            float sx = ix + 0.16f * u, sy = iy + 0.14f * u;
+            float ex = ix + 0.86f * u, ey = iy + 0.86f * u;
+            canvas.drawLine(sx, sy, sx + (ex - sx) * slash, sy + (ey - sy) * slash, slashP);
+        }
+        canvas.restore();
+
+        // Tıklama / otomatik geçiş dalgası: iki halka dışarı yayılır
+        if (burstAt >= 0) {
+            float b = (now - burstAt) / 560f;
+            if (b > 1.18f) {
+                burstAt = -1;
+            } else {
+                for (int k = 0; k < 2; k++) {
+                    float bk = clamp01(b - k * 0.18f);
+                    if (bk <= 0f) continue;
+                    float eased = 1f - (1f - bk) * (1f - bk);
+                    burstP.setAlpha((int) (180 * (1f - bk)));
+                    canvas.drawCircle(cx, cy, orbR * (1f + 0.9f * eased), burstP);
+                }
+            }
+        }
+
+        if (running && !reduceMotion) postInvalidateOnAnimation();
+    }
+
+    private static float clamp01(float v) { return v < 0f ? 0f : (v > 1f ? 1f : v); }
+
+    private static int lerpColor(int a, int b, float t) {
+        int aa = (int) (Color.alpha(a) + (Color.alpha(b) - Color.alpha(a)) * t);
+        int rr = (int) (Color.red(a) + (Color.red(b) - Color.red(a)) * t);
+        int gg = (int) (Color.green(a) + (Color.green(b) - Color.green(a)) * t);
+        int bb = (int) (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t);
+        return Color.argb(aa, rr, gg, bb);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        stop();
+        super.onDetachedFromWindow();
+    }
+}
 }
