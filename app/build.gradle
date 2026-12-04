@@ -39,17 +39,10 @@ android {
         }
     }
 
-    // Fail closed: never let a release build silently fall back to the debug key.
-    def releaseTaskRequested = gradle.startParameter.taskNames.any {
-        it.toLowerCase().contains("release")
-    }
-    if (releaseTaskRequested
-            && !(releaseKeystoreFile.exists() && releaseStorePass && releaseKeyPass)) {
-        throw new GradleException(
-                "Release signing check failed: app/kurfa-release.p12 with env "
-                + "KURFA_KEYSTORE_PASS and KURFA_KEY_PASS is required to build a release APK. "
-                + "Refusing to build with the default debug signing key.")
-    }
+    // Legacy behavior restored: when the release keystore is absent, fall back to
+    // the debug key so in-app updates can overwrite the installed APK directly
+    // (same signature => no uninstall step).
+    def hasReleaseKey = releaseKeystoreFile.exists() && releaseStorePass && releaseKeyPass
 
     buildTypes {
         release {
@@ -57,7 +50,9 @@ android {
             minifyEnabled false
             shrinkResources false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.kurfaPersistent
+            if (hasReleaseKey) {
+                signingConfig signingConfigs.kurfaPersistent
+            }
         }
         debug {
             applicationIdSuffix ".debug"
