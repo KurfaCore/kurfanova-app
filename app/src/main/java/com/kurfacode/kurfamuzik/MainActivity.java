@@ -1169,12 +1169,8 @@ public class MainActivity extends Activity {
     private void showOfflineBanner(String message, boolean showRetry) {
         if (offlineBanner == null) createOfflineBanner();
         if (offlineBanner == null) return;
-        // Single warning only: when the web shell is on screen it shows its own
-        // offline banner, so the native banner would stack on top of it.
-        if (pageLoadedInCurrentProcess) {
-            hideOfflineBanner();
-            return;
-        }
+        // Single warning: the web layer no longer has its own offline banner,
+        // so this native banner is the only one shown.
         if (message != null && offlineBannerText != null) offlineBannerText.setText(message);
         if (offlineBannerRetryButton != null) offlineBannerRetryButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
         offlineBanner.setVisibility(View.VISIBLE);
