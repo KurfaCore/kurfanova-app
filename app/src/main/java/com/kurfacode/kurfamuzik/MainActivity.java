@@ -2378,7 +2378,7 @@ private void applyBackdropBlur(boolean show) {
         }
 
         @Override
-        public boolean onRenderProcessGone(WebView view, WebViewClient.RenderProcessGoneDetail detail) {
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
             // Without this override Android kills the whole process (playback service
             // included) when the Chromium renderer dies. Detach/destroy the dead view
             // and recreate the activity; the started playback service survives that.
