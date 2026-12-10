@@ -18,6 +18,7 @@ import android.media.MediaMetadata;
 import android.media.audiofx.LoudnessEnhancer;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
@@ -130,6 +131,8 @@ public class KurfaPlaybackService extends Service {
     private static WeakReference<WebView> activeWebView = new WeakReference<>(null);
     private static WeakReference<KurfaPlaybackService> activeService = new WeakReference<>(null);
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile Runnable pendingFalseSync;
+    private static volatile int pendingFalseGen = 0;
     private static final Object CACHE_LOCK = new Object();
     private static SimpleCache sharedExoCache;
     private static StandaloneDatabaseProvider sharedDbProvider;
@@ -145,6 +148,8 @@ public class KurfaPlaybackService extends Service {
     private WifiManager.WifiLock wifiLock;
     private final ExecutorService artExecutor = Executors.newSingleThreadExecutor();
     private static volatile String lastLoadedArtUrl = "";
+    private static volatile String lastArtAttemptUrl = "";
+    private static volatile long lastArtAttemptAtMs = 0L;
 
     private ExoPlayer exoPlayer;
     private LoudnessEnhancer loudnessEnhancer;
@@ -549,16 +554,51 @@ public class KurfaPlaybackService extends Service {
         }
     }
 
+    private static void cancelPendingFalseSync() {
+        pendingFalseGen++;
+        Runnable pending = pendingFalseSync;
+        pendingFalseSync = null;
+        if (pending != null) {
+            try { MAIN_HANDLER.removeCallbacks(pending); } catch (Throwable ignored) {}
+        }
+    }
+
     public static void updateState(Context ctx, boolean playing) {
         if (nativeExoMode) return;
+        // A "true" must cancel a pending debounced "false" BEFORE the 1.2s
+        // dispatch guard can early-return, or the pending false fires anyway
+        // and tears down playback that just resumed.
+        if (playing) cancelPendingFalseSync();
         if (isPlaying == playing && (SystemClock.elapsedRealtime() - lastNativeControlDispatchAtMs) < 1200L) {
             return;
         }
+        final Context app = ctx != null ? ctx.getApplicationContext() : null;
+        if (playing) {
+            applyPlayingState(app, true);
+            return;
+        }
+        if (isPlaying) {
+            // Hysteresis: one transient "false" (Chromium pausing media on
+            // backgrounding) used to detach foreground + release locks + kill the
+            // WebView visibility spoof at once; the process then died when the
+            // user opened Chrome. Debounce true->false by 3s; "true" cancels.
+            cancelPendingFalseSync();
+            final int gen = pendingFalseGen;
+            final Context appCtx = app;
+            pendingFalseSync = () -> {
+                if (gen == pendingFalseGen) applyPlayingState(appCtx, false);
+            };
+            MAIN_HANDLER.postDelayed(pendingFalseSync, 3000L);
+            return;
+        }
+        applyPlayingState(app, false);
+    }
+
+    private static void applyPlayingState(Context app, boolean playing) {
         nativeControlSeq++;
         isPlaying = playing;
         KurfaWebView.keepAliveInBackground = playing;
-        if (ctx == null) return;
-        Context app = ctx.getApplicationContext();
+        if (app == null) return;
         try {
             Intent intent = new Intent(app, KurfaPlaybackService.class);
             intent.setAction(ACTION_SYNC);
@@ -642,6 +682,7 @@ public class KurfaPlaybackService extends Service {
     }
 
     public static void stopService(Context ctx) {
+        cancelPendingFalseSync();
         nativeExoMode = false;
         isPlaying = false;
         KurfaWebView.keepAliveInBackground = false;
@@ -686,6 +727,7 @@ public class KurfaPlaybackService extends Service {
                 if (nativeExoMode && exoPlayer != null) {
                     resumeExoInternal();
                 } else {
+                    cancelPendingFalseSync();
                     lastNativeControlDispatchAtMs = SystemClock.elapsedRealtime();
                     isPlaying = true;
                     KurfaWebView.keepAliveInBackground = true;
@@ -737,14 +779,28 @@ public class KurfaPlaybackService extends Service {
 
             @Override
             public void onStop() {
+                // SystemUI sends transport-stop when a (possibly downgraded) media
+                // notification is dismissed or via QS/lockscreen stop. While a song
+                // is active that must mean pause only: REMOVE+stopSelf here made
+                // playback and the notification vanish everywhere with no action
+                // taken inside the app.
+                boolean wasActive = isPlaying || userRequestedPlayback;
                 if (nativeExoMode && exoPlayer != null) {
-                    stopExoInternal(true);
+                    if (wasActive) {
+                        pauseExoInternal();
+                    } else {
+                        stopExoInternal(true);
+                    }
                 } else if (isPlaying) {
-                    dispatchToJs("kurfaNativeTogglePlay");
+                    // Explicit pause, never toggle: JS/native may be desynced and
+                    // a toggle could RESUME playback on a system stop.
+                    dispatchPlayPauseJs(false);
                 }
-                releaseLocks();
-                stopForegroundCompat(true);
-                stopSelf();
+                if (!wasActive) {
+                    releaseLocks();
+                    stopForegroundCompat(true);
+                    stopSelf();
+                }
             }
         });
         mediaSession.setActive(true);
@@ -962,6 +1018,7 @@ public class KurfaPlaybackService extends Service {
         currentTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "Kurfanova Müzik";
         currentArtist = (artist != null && !artist.trim().isEmpty()) ? artist.trim() : "Kurfanova";
         currentThumbUrl = coverUrl != null ? coverUrl.trim() : "";
+        cancelPendingFalseSync();
         userRequestedPlayback = true;
         endedEmittedForTrack = false;
         recoveryAttemptsForTrack = 0;
@@ -1081,6 +1138,7 @@ public class KurfaPlaybackService extends Service {
     }
 
     private void resumeExoInternal() {
+        cancelPendingFalseSync();
         cancelScreenOffFocusRecovery();
         MAIN_HANDLER.removeCallbacks(endedLockReleaseRunnable);
         userRequestedPlayback = true;
@@ -1170,7 +1228,9 @@ public class KurfaPlaybackService extends Service {
         } else {
             releaseLocks();
         }
-        updateSessionAndNotification(active);
+        // A focus-caused pause mid-song (userRequestedPlayback) must not downgrade
+        // the notification to dismissible/paused-away; keep foreground attached.
+        updateSessionAndNotification(active || userRequestedPlayback);
     }
 
     private void scheduleScreenOffFocusRecovery() {
@@ -1190,7 +1250,11 @@ public class KurfaPlaybackService extends Service {
                     || audioMode == AudioManager.MODE_RINGTONE;
             boolean musicActive = audioManager != null && audioManager.isMusicActive();
 
-            if (!screenInteractive && !inCall && !musicActive) {
+            // Resume only a user-requested song, never over another app's music
+            // and never during a call. Screen state no longer blocks resume:
+            // switching to Chrome with nothing else playing must not strand the
+            // song paused (the original background-kill symptom).
+            if (!inCall && !musicActive && userRequestedPlayback) {
                 exoPlayer.play();
             }
         };
@@ -1345,6 +1409,7 @@ public class KurfaPlaybackService extends Service {
                 return START_STICKY;
             }
             boolean targetPlay = !isPlaying;
+            cancelPendingFalseSync();
             lastNativeControlDispatchAtMs = SystemClock.elapsedRealtime();
             isPlaying = targetPlay;
             KurfaWebView.keepAliveInBackground = targetPlay;
@@ -1370,6 +1435,7 @@ public class KurfaPlaybackService extends Service {
         } else if (ACTION_PREV.equals(action)) {
             dispatchToJs("kurfaNativePrevTrack");
         } else if (ACTION_STOP.equals(action)) {
+            cancelPendingFalseSync();
             if (nativeExoMode && exoPlayer != null) {
                 stopExoInternal(true);
             }
@@ -1395,9 +1461,10 @@ public class KurfaPlaybackService extends Service {
             }
         }
 
-        boolean asForeground = isPlaying;
+        boolean asForeground = isPlaying || (nativeExoMode && userRequestedPlayback);
         updateSessionAndNotification(asForeground);
-        if (!isPlaying && (ACTION_SYNC.equals(action) || action == null)) {
+        if (!isPlaying && !userRequestedPlayback
+                && (ACTION_SYNC.equals(action) || action == null)) {
             stopForegroundCompat(false);
         }
         loadArtworkAsyncIfNeeded();
@@ -1435,8 +1502,7 @@ public class KurfaPlaybackService extends Service {
                             PlaybackState.ACTION_PLAY_PAUSE |
                             PlaybackState.ACTION_SKIP_TO_NEXT |
                             PlaybackState.ACTION_SKIP_TO_PREVIOUS |
-                            PlaybackState.ACTION_SEEK_TO |
-                            PlaybackState.ACTION_STOP
+                            PlaybackState.ACTION_SEEK_TO
                     )
                     .setState(
                             isPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
@@ -1564,34 +1630,69 @@ public class KurfaPlaybackService extends Service {
 
     private void loadArtworkAsyncIfNeeded() {
         final String targetUrl = currentThumbUrl;
-        if (targetUrl.isEmpty() || !targetUrl.startsWith("http") || targetUrl.equals(lastLoadedArtUrl)) {
+        if (targetUrl.isEmpty() || targetUrl.equals(lastLoadedArtUrl)) {
             return;
         }
-        lastLoadedArtUrl = targetUrl;
+        long nowMs = System.currentTimeMillis();
+        if (targetUrl.equals(lastArtAttemptUrl) && nowMs - lastArtAttemptAtMs < 30000L) {
+            return;
+        }
+        lastArtAttemptUrl = targetUrl;
+        lastArtAttemptAtMs = nowMs;
         artExecutor.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) new URL(targetUrl).openConnection();
-                conn.setConnectTimeout(3500);
-                conn.setReadTimeout(3500);
-                conn.setDoInput(true);
-                conn.connect();
-                try (InputStream is = conn.getInputStream()) {
-                    BitmapFactory.Options opts = new BitmapFactory.Options();
-                    opts.inSampleSize = 2;
-                    Bitmap bmp = BitmapFactory.decodeStream(is, null, opts);
-                    if (bmp != null && targetUrl.equals(currentThumbUrl)) {
-                        currentArtwork = bmp;
-                        MAIN_HANDLER.post(() -> {
-                            if (activeService.get() == this) {
-                                updateSessionAndNotification(isPlaying);
+            Bitmap bmp = null;
+            // Device-track artwork is served to the WebView through an intercept
+            // URL that only exists in WebView routing; a plain HTTP fetch here
+            // would hit the real origin and fail. Resolve album art locally.
+            int artMarker = targetUrl.indexOf("/__kurfa_albumart__/");
+            if (artMarker >= 0) {
+                try {
+                    String tail = targetUrl.substring(artMarker + "/__kurfa_albumart__/".length()).replaceAll("[^0-9]", "");
+                    if (!tail.isEmpty()) {
+                        long albumId = Long.parseLong(tail);
+                        if (albumId > 0) {
+                            try (InputStream is = getContentResolver().openInputStream(
+                                    Uri.parse("content://media/external/audio/albumart/" + albumId))) {
+                                if (is != null) {
+                                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                                    opts.inSampleSize = 2;
+                                    bmp = BitmapFactory.decodeStream(is, null, opts);
+                                }
                             }
-                        });
+                        }
                     }
+                } catch (Throwable ignored) {
+                    bmp = null;
                 }
-            } catch (Throwable ignored) {
-            } finally {
-                if (conn != null) conn.disconnect();
+            } else if (targetUrl.startsWith("http")) {
+                HttpURLConnection conn = null;
+                try {
+                    conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+                    conn.setConnectTimeout(3500);
+                    conn.setReadTimeout(3500);
+                    conn.setDoInput(true);
+                    conn.connect();
+                    try (InputStream is = conn.getInputStream()) {
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inSampleSize = 2;
+                        bmp = BitmapFactory.decodeStream(is, null, opts);
+                    }
+                } catch (Throwable ignored) {
+                    bmp = null;
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+            if (bmp != null && targetUrl.equals(currentThumbUrl)) {
+                currentArtwork = bmp;
+                // Latch only on success: the old code set this before fetching,
+                // so one offline failure poisoned artwork for the whole session.
+                lastLoadedArtUrl = targetUrl;
+                MAIN_HANDLER.post(() -> {
+                    if (activeService.get() == this) {
+                        updateSessionAndNotification(isPlaying);
+                    }
+                });
             }
         });
     }
@@ -1648,6 +1749,12 @@ public class KurfaPlaybackService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
+        if (isPlaying || userRequestedPlayback) {
+            // Card swiped from Recents while a song plays: this service is started
+            // (not bound) with stopWithTask=false, so it survives by design. The
+            // user stops playback from the notification close action.
+            return;
+        }
         nativeExoMode = false;
         isPlaying = false;
         KurfaWebView.keepAliveInBackground = false;

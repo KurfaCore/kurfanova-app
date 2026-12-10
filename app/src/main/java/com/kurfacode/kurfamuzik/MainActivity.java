@@ -210,6 +210,11 @@ public class MainActivity extends Activity {
     private PendingDownload pendingDownload;
     private volatile String pendingAudioScanRequestId = null;
     private static final String LOCAL_AUDIO_PATH_PREFIX = "/__kurfa_local_audio/";
+    private static final String ALBUM_ART_PATH_PREFIX = "/__kurfa_albumart__/";
+    // Device libraries routinely exceed 2000 tracks; the old hard 400 cap made
+    // most of the phone's music (and search results) invisible. The list UI
+    // renders in pages of 80, so a few thousand lightweight rows are fine.
+    private static final int DEVICE_TRACK_SCAN_LIMIT = 4096;
     private volatile String activeWebOrigin = "https://kurfanova.github.io";
     /**
      * Last committed main-frame page URL, updated on the UI thread (see
@@ -604,6 +609,7 @@ public class MainActivity extends Activity {
         if (!submitNativeTask(() -> {
             JSONObject res = new JSONObject();
             org.json.JSONArray tracks = new org.json.JSONArray();
+            int totalCount = 0;
             try {
                 ContentResolver resolver = getContentResolver();
                 Uri uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
@@ -615,11 +621,13 @@ public class MainActivity extends Activity {
                         MediaStore.Audio.Media.DURATION,
                         MediaStore.Audio.Media.MIME_TYPE,
                         MediaStore.Audio.Media.SIZE,
-                        MediaStore.Audio.Media.DATE_ADDED
+                        MediaStore.Audio.Media.DATE_ADDED,
+                        MediaStore.Audio.Media.ALBUM_ID
                 };
                 String selection = MediaStore.Audio.Media.DURATION + " >= 5000 AND " + MediaStore.Audio.Media.SIZE + " > 16384";
-                try (Cursor cursor = resolver.query(uri, projection, selection, null, MediaStore.Audio.Media.DATE_ADDED + " DESC")) {
+                try (Cursor cursor = resolver.query(uri, projection, selection, null, MediaStore.Audio.Media.DATE_ADDED + " DESC, " + MediaStore.Audio.Media._ID + " DESC")) {
                     if (cursor != null) {
+                        totalCount = cursor.getCount();
                         int idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID);
                         int titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE);
                         int artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST);
@@ -628,7 +636,8 @@ public class MainActivity extends Activity {
                         int mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE);
                         int sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE);
                         int dateAddedCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED);
-                        while (cursor.moveToNext() && tracks.length() < 400) {
+                        int albumIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID);
+                        while (cursor.moveToNext() && tracks.length() < DEVICE_TRACK_SCAN_LIMIT) {
                             long mediaId = cursor.getLong(idCol);
                             String rawTitle = cursor.getString(titleCol);
                             String rawArtist = cursor.getString(artistCol);
@@ -667,13 +676,19 @@ public class MainActivity extends Activity {
                             item.put("dateAdded", dateAddedMs);
                             item.put("mimeType", !TextUtils.isEmpty(mime) ? mime : "audio/mpeg");
                             item.put("streamUrl", activeWebOrigin + LOCAL_AUDIO_PATH_PREFIX + mediaId);
-                            item.put("thumbnail", "./kurfamuzik_logo.png");
+                            long albumId = 0;
+                            try { albumId = cursor.getLong(albumIdCol); } catch (Throwable ignored) {}
+                            item.put("thumbnail", albumId > 0
+                                    ? activeWebOrigin + ALBUM_ART_PATH_PREFIX + albumId
+                                    : "./kurfamuzik_logo_96.webp");
                             tracks.put(item);
                         }
                     }
                 }
                 res.put("success", true);
                 res.put("tracks", tracks);
+                res.put("totalCount", totalCount);
+                res.put("truncated", totalCount > tracks.length());
             } catch (Throwable t) {
                 try {
                     res.put("success", false);
@@ -715,6 +730,39 @@ public class MainActivity extends Activity {
         if (path == null || !path.startsWith(LOCAL_AUDIO_PATH_PREFIX)) return null;
         String tail = path.substring(LOCAL_AUDIO_PATH_PREFIX.length()).replaceAll("[^0-9]", "");
         return tail.isEmpty() ? null : tail;
+    }
+
+    private String extractAlbumArtId(Uri uri) {
+        if (uri == null) return null;
+        String path = uri.getPath();
+        if (path == null || !path.startsWith(ALBUM_ART_PATH_PREFIX)) return null;
+        String tail = path.substring(ALBUM_ART_PATH_PREFIX.length()).replaceAll("[^0-9]", "");
+        return tail.isEmpty() ? null : tail;
+    }
+
+    private WebResourceResponse handleAlbumArtIntercept(String albumIdStr, String method) {
+        Map<String, String> corsHeaders = new HashMap<>();
+        corsHeaders.put("Access-Control-Allow-Origin", "*");
+        corsHeaders.put("Access-Control-Allow-Methods", "GET, OPTIONS");
+        corsHeaders.put("Cache-Control", "public, max-age=604800");
+        if ("OPTIONS".equalsIgnoreCase(method)) {
+            return new WebResourceResponse("image/jpeg", "utf-8", 204, "No Content", corsHeaders, null);
+        }
+        InputStream stream = null;
+        try {
+            long albumId = Long.parseLong(albumIdStr);
+            if (albumId > 0) {
+                Uri artUri = Uri.parse("content://media/external/audio/albumart/" + albumId);
+                stream = getContentResolver().openInputStream(artUri);
+            }
+        } catch (Throwable ignored) {
+            stream = null;
+        }
+        if (stream == null) {
+            return new WebResourceResponse("image/png", "utf-8", 404, "Not Found", corsHeaders,
+                    new java.io.ByteArrayInputStream(new byte[0]));
+        }
+        return new WebResourceResponse("image/jpeg", "utf-8", 200, "OK", corsHeaders, stream);
     }
 
     private WebResourceResponse handleLocalDeviceAudioIntercept(String mediaIdStr, String method, Map<String, String> headers) {
@@ -2409,6 +2457,10 @@ private void applyBackdropBlur(boolean show) {
                 if (localMediaId != null) {
                     return handleLocalDeviceAudioIntercept(localMediaId, request.getMethod(), request.getRequestHeaders());
                 }
+                String albumArtId = extractAlbumArtId(request.getUrl());
+                if (albumArtId != null) {
+                    return handleAlbumArtIntercept(albumArtId, request.getMethod());
+                }
                 String nativeVid = KurfaNativeEngine.extractVideoIdFromNativeAudioUri(request.getUrl());
                 if (nativeVid != null) {
                     try {
@@ -2452,6 +2504,10 @@ private void applyBackdropBlur(boolean show) {
                 String localMediaId = extractLocalAudioMediaId(parsed);
                 if (localMediaId != null) {
                     return handleLocalDeviceAudioIntercept(localMediaId, "GET", null);
+                }
+                String albumArtId = extractAlbumArtId(parsed);
+                if (albumArtId != null) {
+                    return handleAlbumArtIntercept(albumArtId, "GET");
                 }
                 String nativeVid = KurfaNativeEngine.extractVideoIdFromNativeAudioUri(parsed);
                 if (nativeVid != null) {
@@ -2713,6 +2769,9 @@ private void applyBackdropBlur(boolean show) {
         // Do not tear down an active native player just because this activity is
         // destroyed/recreated; the started service outlives it and the user controls
         // it from the notification. WebView-mode audio ends with the WebView anyway.
+        // Only the native engine survives this activity; in WebView-engine mode
+        // the audio source dies with the WebView, so the service must stop here
+        // too instead of lingering as a zombie "playing" shell.
         if (!KurfaPlaybackService.isNativeExoActive()) {
             KurfaPlaybackService.stopService(this);
         }
