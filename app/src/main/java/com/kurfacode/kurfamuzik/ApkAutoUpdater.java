@@ -112,6 +112,20 @@ public final class ApkAutoUpdater {
         new Handler(Looper.getMainLooper()).postDelayed(() -> runUpdateCheck(activity, executor, webView, false), 3500L);
     }
 
+    private static volatile long lastResumeCheckAtMs = System.currentTimeMillis();
+
+    /** Throttled silent re-check on resume: a process that stays resident for
+     *  days must still eventually learn about a new release (the startup-only
+     *  check meant long-lived installs never saw updates). */
+    public static void checkOnResume(Activity activity, ExecutorService executor, WebView webView) {
+        long now = System.currentTimeMillis();
+        if (now - lastResumeCheckAtMs < 60L * 60L * 1000L) return;
+        lastResumeCheckAtMs = now;
+        try {
+            runUpdateCheck(activity, executor, webView, false);
+        } catch (Throwable ignored) {}
+    }
+
     /** Manual check from Ayarlar -> Güncelleme Denetle: downloads APK, exports to İndirilenler, prompts cleanly. */
     public static void checkInteractive(Activity activity, ExecutorService executor, WebView webView) {
         if (!INTERACTIVE_LOCK.compareAndSet(false, true)) {

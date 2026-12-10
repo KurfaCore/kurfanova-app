@@ -166,6 +166,7 @@ public class KurfaPlaybackService extends Service {
     private Runnable pendingFocusRecovery;
     private boolean timeTickScheduled = false;
     private long lastSessionStatePushAtMs = 0L;
+    private long lastSessionSaveAtMs = 0L;
 
     private final Runnable nativePrefetchRunnable = () -> {
         if (!nativeExoMode || !userRequestedPlayback) return;
@@ -242,6 +243,10 @@ public class KurfaPlaybackService extends Service {
                 publishMediaMetadataLocked();
             }
             long nowElapsed = SystemClock.elapsedRealtime();
+            if (userRequestedPlayback && (nowElapsed - lastSessionSaveAtMs) >= 10000L) {
+                lastSessionSaveAtMs = nowElapsed;
+                savePlaybackSession(true);
+            }
             if (!shouldTick || (nowElapsed - lastSessionStatePushAtMs) >= 2000L) {
                 lastSessionStatePushAtMs = nowElapsed;
                 updateSessionPlaybackStateOnly();
@@ -329,7 +334,8 @@ public class KurfaPlaybackService extends Service {
             String coverUrl,
             double startSec
     ) {
-        final String videoId = KurfaNativeEngine.extractVideoId(rawVideoId);
+        final boolean isLocalUri = rawVideoId != null && (rawVideoId.startsWith("content://") || rawVideoId.startsWith("file://"));
+        final String videoId = isLocalUri ? rawVideoId : KurfaNativeEngine.extractVideoId(rawVideoId);
         if (ctx == null || videoId == null) return;
 
         nativeControlSeq++;
@@ -554,6 +560,34 @@ public class KurfaPlaybackService extends Service {
         }
     }
 
+    private void savePlaybackSession(boolean playing) {
+        try {
+            getSharedPreferences("kurfa_playback_session", MODE_PRIVATE).edit()
+                    .putString("videoId", activeVideoId != null ? activeVideoId : "")
+                    .putString("title", currentTitle != null ? currentTitle : "")
+                    .putString("artist", currentArtist != null ? currentArtist : "")
+                    .putString("cover", currentThumbUrl != null ? currentThumbUrl : "")
+                    .putLong("positionMs", currentPositionMs)
+                    .putBoolean("playing", playing)
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private void maybeRequestBatteryExemption() {
+        try {
+            android.content.SharedPreferences prefs = getSharedPreferences("kurfa_battery_prompt", MODE_PRIVATE);
+            if (prefs.getBoolean("prompted", false)) return;
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                Intent batteryIntent = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        android.net.Uri.parse("package:" + getPackageName()));
+                batteryIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(batteryIntent);
+                prefs.edit().putBoolean("prompted", true).apply();
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void cancelPendingFalseSync() {
         pendingFalseGen++;
         Runnable pending = pendingFalseSync;
@@ -683,6 +717,12 @@ public class KurfaPlaybackService extends Service {
 
     public static void stopService(Context ctx) {
         cancelPendingFalseSync();
+        try {
+            if (ctx != null) {
+                ctx.getApplicationContext().getSharedPreferences("kurfa_playback_session", Context.MODE_PRIVATE)
+                        .edit().putBoolean("playing", false).apply();
+            }
+        } catch (Throwable ignored) {}
         nativeExoMode = false;
         isPlaying = false;
         KurfaWebView.keepAliveInBackground = false;
@@ -892,6 +932,7 @@ public class KurfaPlaybackService extends Service {
                             return;
                         }
                         userRequestedPlayback = false;
+                        savePlaybackSession(false);
                         isPlaying = false;
                         stopTimeTick();
                         stopStallWatchdog();
@@ -989,6 +1030,7 @@ public class KurfaPlaybackService extends Service {
 
     private void failNativePlayback(String reason) {
         userRequestedPlayback = false;
+        savePlaybackSession(false);
         isPlaying = false;
         KurfaWebView.keepAliveInBackground = false;
         stopTimeTick();
@@ -1020,6 +1062,8 @@ public class KurfaPlaybackService extends Service {
         currentThumbUrl = coverUrl != null ? coverUrl.trim() : "";
         cancelPendingFalseSync();
         userRequestedPlayback = true;
+        savePlaybackSession(true);
+        maybeRequestBatteryExemption();
         endedEmittedForTrack = false;
         recoveryAttemptsForTrack = 0;
         lastRecoveryPosMs = 0L;
@@ -1092,6 +1136,29 @@ public class KurfaPlaybackService extends Service {
 
     private void prepareAndPlayOnExo(String videoId, double startSec, boolean freshCacheSession) {
         if (exoPlayer == null || mediaSourceFactory == null) return;
+        if (videoId != null && (videoId.startsWith("content://") || videoId.startsWith("file://"))) {
+            // Local device/downloaded file straight from its MediaStore URI:
+            // no loopback proxy, no stream-signature cache pinning. Playing in
+            // the service (not the WebView <audio>) is what lets device songs
+            // survive app switching and renderer pressure.
+            try {
+                MediaItem mediaItem = new MediaItem.Builder().setUri(videoId).build();
+                MediaSource source = new ProgressiveMediaSource.Factory(
+                        new androidx.media3.datasource.DefaultDataSource.Factory(getApplicationContext()))
+                        .createMediaSource(mediaItem);
+                long startMs = startSec > 0 ? Math.round(startSec * 1000.0) : 0L;
+                reachedReadyForTrack = false;
+                lastProgressPosMs = startMs;
+                lastProgressAtMs = SystemClock.elapsedRealtime();
+                exoPlayer.setMediaSource(source, startMs);
+                exoPlayer.prepare();
+                exoPlayer.setPlayWhenReady(true);
+                scheduleStallWatchdog();
+            } catch (Throwable t) {
+                failNativePlayback("Local media failed: " + t.getMessage());
+            }
+            return;
+        }
         String localUrl = KurfaNativeEngine.getLocalNativeAudioUrl(videoId);
         if (localUrl == null) {
             failNativePlayback("Local proxy unavailable");
@@ -1124,6 +1191,7 @@ public class KurfaPlaybackService extends Service {
     private void pauseExoInternal() {
         cancelScreenOffFocusRecovery();
         userRequestedPlayback = false;
+        savePlaybackSession(false);
         stopStallWatchdog();
         MAIN_HANDLER.removeCallbacks(endedLockReleaseRunnable);
         if (exoPlayer != null) {
@@ -1140,6 +1208,7 @@ public class KurfaPlaybackService extends Service {
     private void resumeExoInternal() {
         cancelPendingFalseSync();
         cancelScreenOffFocusRecovery();
+        savePlaybackSession(true);
         MAIN_HANDLER.removeCallbacks(endedLockReleaseRunnable);
         userRequestedPlayback = true;
         if (exoPlayer != null) {
@@ -1183,6 +1252,7 @@ public class KurfaPlaybackService extends Service {
         cancelScreenOffFocusRecovery();
         cancelNextTrackPrefetch();
         userRequestedPlayback = false;
+        savePlaybackSession(false);
         stopTimeTick();
         stopStallWatchdog();
         MAIN_HANDLER.removeCallbacks(endedLockReleaseRunnable);
@@ -1222,7 +1292,10 @@ public class KurfaPlaybackService extends Service {
         int state = exoPlayer.getPlaybackState();
         boolean active = exoPlayer.isPlaying() || (exoPlayer.getPlayWhenReady() && state == Player.STATE_BUFFERING);
         isPlaying = active;
-        KurfaWebView.keepAliveInBackground = active;
+        // Mirror the notification predicate: dropping the visibility spoof on
+        // any non-playing instant (focus-loss pause) freezes JS timers exactly
+        // when recovery needs them.
+        KurfaWebView.keepAliveInBackground = active || userRequestedPlayback;
         if (active) {
             acquireLocks();
         } else {
@@ -1237,13 +1310,16 @@ public class KurfaPlaybackService extends Service {
         cancelScreenOffFocusRecovery();
         final ExoPlayer targetPlayer = exoPlayer;
         final String targetVideoId = activeVideoId;
-        pendingFocusRecovery = () -> {
-            pendingFocusRecovery = null;
-            if (!nativeExoMode || exoPlayer != targetPlayer || exoPlayer == null) return;
-            if (targetVideoId == null || !targetVideoId.equals(activeVideoId)) return;
-            if (!userRequestedPlayback || exoPlayer.getPlayWhenReady()) return;
-
-            boolean screenInteractive = powerManager != null && powerManager.isInteractive();
+        final int[] attempts = {0};
+        final Runnable[] self = new Runnable[1];
+        self[0] = () -> {
+            if (pendingFocusRecovery != self[0]) return; // cancelled or superseded
+            if (!nativeExoMode || exoPlayer != targetPlayer || exoPlayer == null
+                    || targetVideoId == null || !targetVideoId.equals(activeVideoId)
+                    || !userRequestedPlayback || exoPlayer.getPlayWhenReady()) {
+                pendingFocusRecovery = null;
+                return;
+            }
             int audioMode = audioManager != null ? audioManager.getMode() : AudioManager.MODE_NORMAL;
             boolean inCall = audioMode == AudioManager.MODE_IN_CALL
                     || audioMode == AudioManager.MODE_IN_COMMUNICATION
@@ -1254,10 +1330,41 @@ public class KurfaPlaybackService extends Service {
             // and never during a call. Screen state no longer blocks resume:
             // switching to Chrome with nothing else playing must not strand the
             // song paused (the original background-kill symptom).
-            if (!inCall && !musicActive && userRequestedPlayback) {
+            if (!inCall && !musicActive) {
                 exoPlayer.play();
+                if (!exoPlayer.isPlaying()) {
+                    // playWhenReady flips instantly but playback may still be
+                    // suppressed; verify once more before giving up. This
+                    // replaces pendingFocusRecovery, so cancellation still works.
+                    final Runnable[] verify = new Runnable[1];
+                    verify[0] = () -> {
+                        if (pendingFocusRecovery != verify[0]) return;
+                        pendingFocusRecovery = null;
+                        if (nativeExoMode && exoPlayer == targetPlayer && exoPlayer != null
+                                && targetVideoId != null && targetVideoId.equals(activeVideoId)
+                                && userRequestedPlayback && !exoPlayer.isPlaying()) {
+                            exoPlayer.play();
+                        }
+                    };
+                    pendingFocusRecovery = verify[0];
+                    MAIN_HANDLER.postDelayed(verify[0], 1500L);
+                } else {
+                    pendingFocusRecovery = null;
+                }
+                return;
+            }
+            // The other app may still be sounding at +800ms (exactly why it
+            // stole focus). The old single-shot check then stranded the song
+            // forever, so retry with backoff (bounded ~30s) until the user
+            // pauses or the track changes (cancel sites clear pendingFocusRecovery).
+            if (attempts[0] < 20) {
+                attempts[0]++;
+                MAIN_HANDLER.postDelayed(self[0], 1500L);
+            } else {
+                pendingFocusRecovery = null;
             }
         };
+        pendingFocusRecovery = self[0];
         MAIN_HANDLER.postDelayed(pendingFocusRecovery, SCREEN_OFF_FOCUS_RECOVERY_DELAY_MS);
     }
 
@@ -1378,9 +1485,24 @@ public class KurfaPlaybackService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
-            // Sticky restart after a system/OEM kill: playback statics are reset, so
-            // this instance could only linger as a zombie (or trip the ~5s
-            // startForeground rule and get the process killed). Stop quietly.
+            // Sticky restart after a system/OEM kill: playback statics are reset.
+            // If a session was playing when the process died, rebuild it (the
+            // system grants startForeground leeway on sticky restarts) instead
+            // of vanishing with the notification.
+            try {
+                android.content.SharedPreferences prefs = getSharedPreferences("kurfa_playback_session", MODE_PRIVATE);
+                String vid = prefs.getString("videoId", "");
+                if (prefs.getBoolean("playing", false) && vid != null && !vid.isEmpty()) {
+                    long posMs = prefs.getLong("positionMs", 0L);
+                    currentPositionMs = posMs;
+                    startOrUpdateNativePlayback(vid,
+                            prefs.getString("title", "Kurfanova Müzik"),
+                            prefs.getString("artist", "Kurfanova"),
+                            prefs.getString("cover", ""),
+                            posMs / 1000.0);
+                    return START_STICKY;
+                }
+            } catch (Throwable ignored) {}
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -1566,9 +1688,15 @@ public class KurfaPlaybackService extends Service {
                     startForeground(NOTIFICATION_ID, notif);
                 }
             } catch (Throwable t) {
+                // Never linger as a killable background service silently: retry
+                // untyped once, and stop loudly if foreground still fails.
+                android.util.Log.e("KurfaPlayback", "startForeground failed; retrying untyped", t);
                 try {
-                    if (notificationManager != null) notificationManager.notify(NOTIFICATION_ID, notif);
-                } catch (Throwable ignored) {}
+                    startForeground(NOTIFICATION_ID, notif);
+                } catch (Throwable t2) {
+                    android.util.Log.e("KurfaPlayback", "startForeground retry failed; stopping", t2);
+                    stopSelf();
+                }
             }
         } else if (notificationManager != null) {
             try {

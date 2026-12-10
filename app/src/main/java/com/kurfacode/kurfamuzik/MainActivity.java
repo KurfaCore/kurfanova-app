@@ -216,6 +216,10 @@ public class MainActivity extends Activity {
     // renders in pages of 80, so a few thousand lightweight rows are fine.
     private static final int DEVICE_TRACK_SCAN_LIMIT = 4096;
     private volatile String activeWebOrigin = "https://kurfanova.github.io";
+    // Set when the renderer died and recreate() is running: onDestroy of the
+    // old instance must not stop the playback service in WebView mode either,
+    // or the notification/service dies with the UI reload.
+    private static volatile boolean sRendererGoneRecreating = false;
     /**
      * Last committed main-frame page URL, updated on the UI thread (see
      * {@code onPageFinished}). Read from JavaBridge threads via {@link #isTrustedBridgeOrigin()}.
@@ -577,12 +581,15 @@ public class MainActivity extends Activity {
                             ? media.mimeType
                             : (wantVideo ? "video/mp4" : "audio/mp4");
 
-                    long savedBytes = streamDownloadToDevice(media, safeFileName, resolvedMime, progressCb);
+                    long[] bytesHolder = new long[1];
+                    String savedUri = streamDownloadToDevice(media, safeFileName, resolvedMime, progressCb, bytesHolder);
+                    long savedBytes = bytesHolder[0];
                     if (savedBytes > 0L) {
                         res.put("success", true);
                         res.put("fileName", safeFileName);
                         res.put("mimeType", resolvedMime);
                         res.put("bytesDownloaded", savedBytes);
+                        if (savedUri != null && !savedUri.isEmpty()) res.put("filePath", savedUri);
                     } else {
                         res.put("success", false);
                         res.put("error", "Cihaz depolamasına yazılamadı");
@@ -926,7 +933,7 @@ public class MainActivity extends Activity {
                     }
                 }
                 if (playbackWakeLock != null && !playbackWakeLock.isHeld()) {
-                    playbackWakeLock.acquire();
+                    playbackWakeLock.acquire(4 * 60 * 60 * 1000L);
                 }
             } else if (playbackWakeLock != null && playbackWakeLock.isHeld()) {
                 playbackWakeLock.release();
@@ -1021,6 +1028,17 @@ public class MainActivity extends Activity {
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
+        // Pin renderer priority: the platform default waives the renderer when
+        // not visible, making it the LMK's first kill target the moment Chrome
+        // opens. BOUND + not-waived ties renderer importance to the app
+        // process, which the foreground playback service protects.
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                settings.setRendererPriorityWaived(false);
+            }
+        } catch (Throwable ignored) {}
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
@@ -2069,11 +2087,12 @@ private void applyBackdropBlur(boolean show) {
         return true;
     }
 
-    private long streamDownloadToDevice(
+    private String streamDownloadToDevice(
             KurfaNativeEngine.ResolvedAudio media,
             String fileName,
             String mimeType,
-            KurfaNativeEngine.DownloadProgressListener progressCb
+            KurfaNativeEngine.DownloadProgressListener progressCb,
+            long[] bytesOut
     ) throws IOException {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContentResolver();
@@ -2094,7 +2113,8 @@ private void applyBackdropBlur(boolean show) {
                 values.clear();
                 values.put(MediaStore.Downloads.IS_PENDING, 0);
                 resolver.update(itemUri, values, null, null);
-                return bytes;
+                bytesOut[0] = bytes;
+                return itemUri.toString();
             } catch (IOException | SecurityException e) {
                 try { resolver.delete(itemUri, null, null); } catch (Exception ignored) {}
                 if (e instanceof IOException) throw (IOException) e;
@@ -2124,7 +2144,8 @@ private void applyBackdropBlur(boolean show) {
                 new String[]{mimeType},
                 null
         );
-        return bytes;
+        bytesOut[0] = bytes;
+        return Uri.fromFile(targetFile).toString();
     }
 
     private static File resolveUniqueFile(File directory, String fileName) {
@@ -2374,6 +2395,7 @@ private void applyBackdropBlur(boolean show) {
 
         @Override
         public void onPageFinished(WebView view, String url) {
+            sRendererGoneRecreating = false;
             super.onPageFinished(view, url);
             if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) return;
             Uri parsed = Uri.parse(url);
@@ -2440,6 +2462,7 @@ private void applyBackdropBlur(boolean show) {
                 }
                 if (view != null) view.destroy();
             } catch (Throwable ignored) {}
+            sRendererGoneRecreating = true;
             if (!isFinishing() && !isDestroyed()) {
                 try { recreate(); } catch (Throwable ignored) {}
             }
@@ -2684,6 +2707,7 @@ private void applyBackdropBlur(boolean show) {
     @Override
     protected void onResume() {
         super.onResume();
+        ApkAutoUpdater.checkOnResume(this, nativeExecutor, webView);
         if (webView != null) {
             webView.onResume();
             webView.resumeTimers();
@@ -2772,7 +2796,7 @@ private void applyBackdropBlur(boolean show) {
         // Only the native engine survives this activity; in WebView-engine mode
         // the audio source dies with the WebView, so the service must stop here
         // too instead of lingering as a zombie "playing" shell.
-        if (!KurfaPlaybackService.isNativeExoActive()) {
+        if (!KurfaPlaybackService.isNativeExoActive() && !sRendererGoneRecreating) {
             KurfaPlaybackService.stopService(this);
         }
         nativeExecutor.shutdownNow();
