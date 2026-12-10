@@ -66,6 +66,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.RenderProcessGoneDetail;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
