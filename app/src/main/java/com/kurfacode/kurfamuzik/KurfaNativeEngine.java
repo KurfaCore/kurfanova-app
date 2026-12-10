@@ -1723,6 +1723,10 @@ final class KurfaNativeEngine {
                     "Not Found".getBytes(StandardCharsets.UTF_8),
                     "HEAD".equals(method));
         } catch (IOException ignored) {
+        } catch (Throwable ignored) {
+            // A resolver/proxy RuntimeException or Error on this worker thread must
+            // never reach the uncaught-exception handler and kill the whole process
+            // (and with it, playback) mid-song. The socket closes via try-with-resources.
         } finally {
             if (responseBody != null) {
                 try { responseBody.close(); } catch (IOException ignored) {}

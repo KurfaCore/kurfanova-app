@@ -1116,6 +1116,12 @@ public class KurfaPlaybackService extends Service {
     }
 
     private void stopExoInternal(boolean clearTrack, long expectedSeq, boolean silentState) {
+        if (expectedSeq >= 0L && expectedSeq != nativeControlSeq) {
+            // Stale stop: a newer play already superseded it. Return before touching
+            // the player, watchdog or locks of the track now playing (the check used
+            // to run after that damage was already done).
+            return;
+        }
         cancelScreenOffFocusRecovery();
         cancelNextTrackPrefetch();
         userRequestedPlayback = false;
@@ -1131,11 +1137,8 @@ public class KurfaPlaybackService extends Service {
         if (clearTrack) {
             activeVideoId = "";
         }
-        // If HTML5/Local playback already took ownership (via updateState(ctx, true)) after stopNative was queued,
-        // do not clobber locks, notification state, or emit stale playing=false to WebView.
-        if (expectedSeq >= 0L && expectedSeq != nativeControlSeq) {
-            return;
-        }
+        // HTML5/Local ownership taken after stopNative was queued is covered by the
+        // sequence check at the top of this method.
         isPlaying = false;
         KurfaWebView.keepAliveInBackground = false;
         releaseLocks();
@@ -1310,7 +1313,14 @@ public class KurfaPlaybackService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null ? intent.getAction() : ACTION_SYNC;
+        if (intent == null) {
+            // Sticky restart after a system/OEM kill: playback statics are reset, so
+            // this instance could only linger as a zombie (or trip the ~5s
+            // startForeground rule and get the process killed). Stop quietly.
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        String action = intent.getAction();
 
         if (ACTION_PLAY_NATIVE.equals(action) && intent != null) {
             String vid = intent.getStringExtra(EXTRA_VIDEO_ID);

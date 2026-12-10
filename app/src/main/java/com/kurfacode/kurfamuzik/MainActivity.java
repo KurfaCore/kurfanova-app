@@ -261,6 +261,7 @@ public class MainActivity extends Activity {
     private long lastRetryAttemptAt = 0L;
     private boolean pendingLibraryOpenAfterCacheLoad = false;
     private int offlineLibraryOpenAttempts = 0;
+    private int offlineLibraryGeneration = 0;
     private boolean shellLibraryOpenFailed = false;
     private static final int OFFLINE_LIBRARY_OPEN_MAX_ATTEMPTS = 8;
     private LinearLayout offlineBanner;
@@ -1064,7 +1065,9 @@ public class MainActivity extends Activity {
                     mainHandler.post(() -> {
                         if (isFinishing() || isDestroyed()) return;
                         pendingRetryOnReconnect = true;
-                        if (hasLoadedAppShell && webView != null && pageLoadedInCurrentProcess) {
+                        // No banner over an active song: a transient signal loss while
+                        // listening covered the player and auto-navigated 15s later.
+                        if (!KurfaPlaybackService.isPlaying && hasLoadedAppShell && webView != null && pageLoadedInCurrentProcess) {
                             isShowingCachedShell = true;
                             showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
                         }
@@ -1086,9 +1089,13 @@ public class MainActivity extends Activity {
         // felt like an F5 and desynced the player bar from native playback (the audio kept
         // playing while the freshly reloaded UI showed the track as stopped). Only the offline
         // state is dropped; the web layer refetches on its own.
-        if (pageLoadedInCurrentProcess && !isShowingErrorPage && !shellLibraryOpenFailed) {
-            pendingRetryOnReconnect = false;
+        // Never reload under an active song (full reload kills HTML5 audio and desyncs
+        // the native player UI). Keep the retry armed while playing so it runs later.
+        boolean playbackActive = KurfaPlaybackService.isPlaying;
+        if ((pageLoadedInCurrentProcess && !isShowingErrorPage && !shellLibraryOpenFailed) || playbackActive) {
+            if (!playbackActive) pendingRetryOnReconnect = false;
             isShowingCachedShell = false;
+            try { webView.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT); } catch (Throwable ignored) {}
             hideOfflineBanner();
             return;
         }
@@ -1163,13 +1170,20 @@ public class MainActivity extends Activity {
     }
 
     private void openLibraryInLoadedShell() {
+        offlineLibraryGeneration++;
+        openLibraryInLoadedShell(offlineLibraryGeneration, 0);
+    }
+
+    private void openLibraryInLoadedShell(final int generation, final int attempt) {
         if (webView == null || isFinishing() || isDestroyed()) return;
-        // Fire-and-forget used to hide the banner even when switchTab was missing
-        // (stale cached index.html / missing app.min.js), leaving the user on a dead
-        // shell with no tap target. The call now reports whether the Library really
-        // opened and the banner is only dismissed on success.
-        final String js = "(function(){try{if(typeof window.switchTab==='function'){window.switchTab('kutuphanem');return 'ok';}}catch(e){}try{var b=document.querySelector('[data-tab=\"kutuphanem\"]');if(b){b.click();return 'ok';}}catch(e){}return 'missing';})();";
+        if (generation != offlineLibraryGeneration) return;
+        // Success is only reported once the Library pane is actually active. The old
+        // check returned 'ok' after calling switchTab (or clicking the nav button, which
+        // exists in static HTML even when app.js is dead), hiding the banner over a
+        // dead shell with no way to recover.
+        final String js = "(function(){try{if(typeof window.switchTab==='function'){window.switchTab('kutuphanem');}}catch(e){try{var b=document.querySelector('[data-tab=\"kutuphanem\"]');if(b)b.click();}catch(_){}}var p=document.getElementById('tab-kutuphanem');return (p&&p.classList.contains('active'))?'ok':'missing';})();";
         webView.evaluateJavascript(js, value -> {
+            if (generation != offlineLibraryGeneration || isFinishing() || isDestroyed()) return;
             String result = value == null ? "" : value.replace("\"", "").trim();
             if ("ok".equals(result)) {
                 offlineLibraryOpenAttempts = 0;
@@ -1177,14 +1191,20 @@ public class MainActivity extends Activity {
                 hideOfflineBanner();
                 return;
             }
-            // The deferred bundle may still be evaluating; retry briefly. On final
-            // failure the banner stays visible so tap and the 15s auto-continue keep
-            // working instead of leaving a blank screen behind a vanished orb.
-            if (offlineLibraryOpenAttempts < OFFLINE_LIBRARY_OPEN_MAX_ATTEMPTS) {
-                offlineLibraryOpenAttempts++;
-                offlineHandler.postDelayed(this::openLibraryInLoadedShell, 400L);
+            // The deferred bundle may still be evaluating; retry briefly. Each chain
+            // carries its own attempt count + generation, so overlapping chains from
+            // impatient taps can no longer burn each other's retries or act stale.
+            if (attempt < OFFLINE_LIBRARY_OPEN_MAX_ATTEMPTS) {
+                offlineHandler.postDelayed(() -> openLibraryInLoadedShell(generation, attempt + 1), 400L);
             } else {
                 shellLibraryOpenFailed = true;
+                // Re-arm the auto-continue: previously the first failed attempt stopped
+                // the orb forever (frozen ring, dead 15s promise) for that showing.
+                offlineNavigating = false;
+                if (offlineBannerRetryButton != null) offlineBannerRetryButton.setEnabled(true);
+                if (offlineOrb != null && offlineBanner != null && offlineBanner.getVisibility() == View.VISIBLE) {
+                    offlineOrb.start(OFFLINE_AUTO_CONTINUE_MS);
+                }
             }
         });
     }
@@ -1192,7 +1212,7 @@ public class MainActivity extends Activity {
     private void navigateToLibraryOffline() {
         if (webView == null || isFinishing() || isDestroyed()) return;
         offlineLibraryOpenAttempts = 0;
-        if (pageLoadedInCurrentProcess) {
+        if (pageLoadedInCurrentProcess && !shellLibraryOpenFailed) {
             // The banner is dismissed by openLibraryInLoadedShell() only after the
             // Library tab is confirmed open, so a broken shell keeps a tap target.
             openLibraryInLoadedShell();
@@ -1243,7 +1263,7 @@ private void createOfflineBanner() {
                 // Blur'un ilk karedeki yükü animasyonu yemesin diye giriş bir an gecikir
                 applyBackdropBlur(true);
                 postDelayed(() -> {
-                    if (getVisibility() != View.VISIBLE) return;
+                    if (getVisibility() != View.VISIBLE || offlineNavigating) return;
                     playBannerEnter();
                     offlineOrb.start(OFFLINE_AUTO_CONTINUE_MS);
                 }, 70);
@@ -1259,6 +1279,15 @@ private void createOfflineBanner() {
     offlineBanner.setFocusable(true);
     offlineBanner.setClipChildren(false);
     offlineBanner.setClipToPadding(false);
+    // Tap anywhere continues, not only the small orb square: touches elsewhere were
+    // silently swallowed by this clickable full-screen container.
+    offlineBanner.setOnTouchListener((v, event) -> {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            continueToLibrary(false);
+            return true;
+        }
+        return false;
+    });
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
         offlineBanner.setElevation(dpToPx(24));
         offlineBanner.setOutlineProvider(null);
@@ -1308,7 +1337,7 @@ private void createOfflineBanner() {
         offlineBannerRetryButton.setStateListAnimator(null);
         offlineBannerRetryButton.setElevation(0f);
     }
-    FrameLayout.LayoutParams btnP = new FrameLayout.LayoutParams(dpToPx(140), dpToPx(140));
+    FrameLayout.LayoutParams btnP = new FrameLayout.LayoutParams(dpToPx(260), dpToPx(260));
     btnP.gravity = Gravity.CENTER;
     offlineBannerRetryButton.setLayoutParams(btnP);
     stage.addView(offlineBannerRetryButton);
@@ -1318,8 +1347,13 @@ private void createOfflineBanner() {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             offlineOrb.setHeld(true);
+            // Fire on press, not release: holding the orb used to freeze the countdown
+            // and do nothing until the finger lifted, which read as a locked screen.
+            continueToLibrary(false);
+            return true;
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             offlineOrb.setHeld(false);
+            return true;
         }
         return false;
     });
@@ -1362,12 +1396,16 @@ private void continueToLibrary(boolean auto) {
     if (offlineBanner == null || offlineBanner.getVisibility() != View.VISIBLE) return;
     if (isFinishing() || isDestroyed()) return;
 
+    if (auto && KurfaPlaybackService.isPlaying) {
+        // The 15s countdown must never switch tabs/reload under an active song.
+        hideOfflineBanner();
+        return;
+    }
     offlineNavigating = true;
     offlineBannerRetryButton.setEnabled(false);
-    if (offlineOrb != null) {
-        offlineOrb.stop();
-        if (!auto) offlineOrb.playBurst();
-    }
+    // Do not stop() the orb here: stop() froze the burst on its first invisible
+    // frame. The countdown ends by itself (doneFired) and hide stops the orb.
+    if (offlineOrb != null && !auto) offlineOrb.playBurst();
     if (!auto) offlineBannerRetryButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
 
     offlineHandler.postDelayed(() -> {
@@ -1459,6 +1497,7 @@ private void applyBackdropBlur(boolean show) {
     };
 
     private void hideOfflineBanner() {
+        offlineLibraryGeneration++;
         if (offlineBanner != null) offlineBanner.setVisibility(View.GONE);
         isOfflineBannerVisible = false;
     }
@@ -2304,11 +2343,21 @@ private void applyBackdropBlur(boolean show) {
                 isShowingCachedShell = false;
                 isShowingErrorPage = false;
                 pendingRetryOnReconnect = false;
+                shellLibraryOpenFailed = false;
                 hideOfflineBanner();
                 if (pendingLibraryOpenAfterCacheLoad) {
                     pendingLibraryOpenAfterCacheLoad = false;
                     offlineLibraryOpenAttempts = 0;
                     openLibraryInLoadedShell();
+                }
+                // A fresh page starts with JS assuming "not playing"; push the real
+                // native state shortly after commit or the UI desyncs from the audio.
+                if (KurfaPlaybackService.isNativeExoActive()) {
+                    offlineHandler.postDelayed(() -> {
+                        if (!isFinishing() && !isDestroyed() && KurfaPlaybackService.isNativeExoActive()) {
+                            KurfaPlaybackService.syncNativeExoState();
+                        }
+                    }, 600L);
                 }
             } else {
                 isShowingCachedShell = true;
@@ -2319,12 +2368,33 @@ private void applyBackdropBlur(boolean show) {
                 // keeps the orb up and waits for a tap or the 15s countdown; only a
                 // user-initiated navigation opens the Library by itself.
                 showOfflineBanner(null, true);
+                try { view.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT); } catch (Throwable ignored) {}
                 if (pendingLibraryOpenAfterCacheLoad) {
                     pendingLibraryOpenAfterCacheLoad = false;
                     offlineLibraryOpenAttempts = 0;
                     openLibraryInLoadedShell();
                 }
             }
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView view, WebViewClient.RenderProcessGoneDetail detail) {
+            // Without this override Android kills the whole process (playback service
+            // included) when the Chromium renderer dies. Detach/destroy the dead view
+            // and recreate the activity; the started playback service survives that.
+            try {
+                Log.w("KurfaWebView", "Renderer gone (didCrash=" + (detail != null && detail.didCrash()) + "), recreating activity");
+            } catch (Throwable ignored) {}
+            try {
+                if (view != null && view.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) view.getParent()).removeView(view);
+                }
+                if (view != null) view.destroy();
+            } catch (Throwable ignored) {}
+            if (!isFinishing() && !isDestroyed()) {
+                try { recreate(); } catch (Throwable ignored) {}
+            }
+            return true;
         }
 
         @Override
@@ -2340,19 +2410,27 @@ private void applyBackdropBlur(boolean show) {
                 }
                 String nativeVid = KurfaNativeEngine.extractVideoIdFromNativeAudioUri(request.getUrl());
                 if (nativeVid != null) {
-                    return KurfaNativeEngine.handleNativeAudioIntercept(
-                            nativeVid,
-                            request.getMethod(),
-                            request.getRequestHeaders()
-                    );
+                    try {
+                        return KurfaNativeEngine.handleNativeAudioIntercept(
+                                nativeVid,
+                                request.getMethod(),
+                                request.getRequestHeaders()
+                        );
+                    } catch (Throwable ignored) {
+                        return null;
+                    }
                 }
                 String nativeClipVid = KurfaNativeEngine.extractVideoIdFromNativeVideoUri(request.getUrl());
                 if (nativeClipVid != null) {
-                    return KurfaNativeEngine.handleNativeVideoIntercept(
-                            nativeClipVid,
-                            request.getMethod(),
-                            request.getRequestHeaders()
-                    );
+                    try {
+                        return KurfaNativeEngine.handleNativeVideoIntercept(
+                                nativeClipVid,
+                                request.getMethod(),
+                                request.getRequestHeaders()
+                        );
+                    } catch (Throwable ignored) {
+                        return null;
+                    }
                 }
                 if (isAdRequest(request.getUrl())) {
                     return createEmptyResponse();
@@ -2445,6 +2523,7 @@ private void applyBackdropBlur(boolean show) {
                     triedFallbackUrl = true;
                     activeWebOrigin = "https://kurfanova.kurfa.workers.dev";
                     lastFailedUrl = FALLBACK_URL;
+                    try { view.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT); } catch (Throwable ignored) {}
                     view.loadUrl(FALLBACK_URL);
                     return;
                 }
@@ -2494,6 +2573,7 @@ private void applyBackdropBlur(boolean show) {
                     triedFallbackUrl = true;
                     activeWebOrigin = "https://kurfanova.kurfa.workers.dev";
                     lastFailedUrl = FALLBACK_URL;
+                    try { view.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT); } catch (Throwable ignored) {}
                     view.loadUrl(FALLBACK_URL);
                 }
             }
@@ -2553,10 +2633,18 @@ private void applyBackdropBlur(boolean show) {
         }
         if (pendingRetryOnReconnect && isNetworkAvailable()
                 && (isShowingCachedShell || isShowingErrorPage || isOfflineBannerVisible)) {
-            long now = System.currentTimeMillis();
-            if (now - lastRetryAttemptAt >= 2500L) {
-                lastRetryAttemptAt = now;
-                retryLoadInternal();
+            // Mirror handleNetworkAvailable: a usable shell must not reload on resume
+            // (that killed/desynced playback), and nothing reloads under an active song.
+            if (pageLoadedInCurrentProcess && !isShowingErrorPage && !shellLibraryOpenFailed) {
+                pendingRetryOnReconnect = false;
+                isShowingCachedShell = false;
+                hideOfflineBanner();
+            } else if (!KurfaPlaybackService.isPlaying) {
+                long now = System.currentTimeMillis();
+                if (now - lastRetryAttemptAt >= 2500L) {
+                    lastRetryAttemptAt = now;
+                    retryLoadInternal();
+                }
             }
         }
         // Screen unlocked / app reopened: JS timers may have been frozen while locked, so push the
@@ -2621,7 +2709,12 @@ private void applyBackdropBlur(boolean show) {
         releaseOfflineBanner();
         unregisterNetworkCallback();
         updatePlaybackWakeLock(false);
-        KurfaPlaybackService.stopService(this);
+        // Do not tear down an active native player just because this activity is
+        // destroyed/recreated; the started service outlives it and the user controls
+        // it from the notification. WebView-mode audio ends with the WebView anyway.
+        if (!KurfaPlaybackService.isNativeExoActive()) {
+            KurfaPlaybackService.stopService(this);
+        }
         nativeExecutor.shutdownNow();
         hideCustomView();
         CookieManager.getInstance().flush();
