@@ -1033,10 +1033,8 @@ public class MainActivity extends Activity {
         // opens. BOUND + not-waived ties renderer importance to the app
         // process, which the foreground playback service protects.
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false);
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                settings.setRendererPriorityWaived(false);
             }
         } catch (Throwable ignored) {}
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
