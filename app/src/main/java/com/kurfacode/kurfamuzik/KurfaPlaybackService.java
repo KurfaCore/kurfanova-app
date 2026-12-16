@@ -80,12 +80,14 @@ public class KurfaPlaybackService extends Service {
     private static final long NATIVE_PREFETCH_DELAY_MS = 5_000L;
 
     static final class NativeQueueTrack {
+        final String matchId;
         final String videoId;
         final String title;
         final String artist;
         final String cover;
 
-        NativeQueueTrack(String videoId, String title, String artist, String cover) {
+        NativeQueueTrack(String matchId, String videoId, String title, String artist, String cover) {
+            this.matchId = matchId != null ? matchId : "";
             this.videoId = videoId;
             this.title = title;
             this.artist = artist;
@@ -96,6 +98,7 @@ public class KurfaPlaybackService extends Service {
     private static final Object QUEUE_LOCK = new Object();
     private static final List<NativeQueueTrack> NATIVE_QUEUE = new ArrayList<>();
     private static volatile int nativeQueueIndex = -1;
+    private static volatile int desiredRepeatMode = 0;
     private static volatile boolean desiredSkipSilence = false;
     private static volatile float desiredSpeed = 1.0f;
     private static volatile float desiredPitch = 1.0f;
@@ -354,15 +357,6 @@ public class KurfaPlaybackService extends Service {
             KurfaPlaybackService svc = activeService.get();
             if (svc != null) {
                 svc.startOrUpdateNativePlayback(videoId, currentTitle, currentArtist, currentThumbUrl, startSec);
-                try {
-                    Intent syncIntent = new Intent(app, KurfaPlaybackService.class);
-                    syncIntent.setAction(ACTION_SYNC);
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        app.startForegroundService(syncIntent);
-                    } else {
-                        app.startService(syncIntent);
-                    }
-                } catch (Throwable ignored) {}
                 return;
             }
             try {
@@ -442,16 +436,31 @@ public class KurfaPlaybackService extends Service {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject obj = arr.optJSONObject(i);
                     if (obj == null) continue;
-                    String rawId = obj.optString("videoId", "");
-                    if (rawId.isEmpty()) rawId = obj.optString("id", "");
-                    String videoId = KurfaNativeEngine.extractVideoId(rawId);
-                    if (videoId == null) continue;
+                    String trackId = obj.optString("id", "").trim();
+                    String localUri = obj.optString("localUri", "").trim();
+                    if (localUri.isEmpty()) {
+                        String fp = obj.optString("filePath", "").trim();
+                        if (fp.startsWith("content://") || fp.startsWith("file://")) {
+                            localUri = fp;
+                        }
+                    }
+                    String playbackTarget = null;
+                    if (localUri.startsWith("content://") || localUri.startsWith("file://")) {
+                        playbackTarget = localUri;
+                    } else {
+                        String rawId = obj.optString("videoId", "");
+                        if (rawId.isEmpty()) rawId = obj.optString("ytId", "");
+                        if (rawId.isEmpty()) rawId = trackId;
+                        playbackTarget = KurfaNativeEngine.extractVideoId(rawId);
+                    }
+                    if (playbackTarget == null || playbackTarget.isEmpty()) continue;
+                    String matchId = !trackId.isEmpty() ? trackId : playbackTarget;
                     String title = obj.optString("title", "Kurfanova Müzik");
                     String artist = obj.optString("artist", "Kurfanova");
                     String cover = obj.optString("cover", "");
                     if (cover.isEmpty()) cover = obj.optString("coverUrl", "");
                     if (cover.isEmpty()) cover = obj.optString("thumbnail", "");
-                    parsed.add(new NativeQueueTrack(videoId, title, artist, cover));
+                    parsed.add(new NativeQueueTrack(matchId, playbackTarget, title, artist, cover));
                 }
             } catch (Throwable ignored) {
                 return;
@@ -474,6 +483,10 @@ public class KurfaPlaybackService extends Service {
                 svc.scheduleNextTrackPrefetch();
             }
         });
+    }
+
+    public static void setRepeatModeNative(int mode) {
+        desiredRepeatMode = Math.max(0, Math.min(2, mode));
     }
 
     public static void setSkipSilenceNative(boolean enabled) {
@@ -519,7 +532,8 @@ public class KurfaPlaybackService extends Service {
     private static int findQueueIndexByVideoIdLocked(String videoId) {
         if (videoId == null || videoId.isEmpty()) return -1;
         for (int i = 0; i < NATIVE_QUEUE.size(); i++) {
-            if (videoId.equals(NATIVE_QUEUE.get(i).videoId)) {
+            NativeQueueTrack t = NATIVE_QUEUE.get(i);
+            if (videoId.equals(t.videoId) || videoId.equals(t.matchId)) {
                 return i;
             }
         }
@@ -530,11 +544,16 @@ public class KurfaPlaybackService extends Service {
         synchronized (QUEUE_LOCK) {
             if (NATIVE_QUEUE.isEmpty()) return null;
             int idx = nativeQueueIndex;
-            if (idx < 0 || idx >= NATIVE_QUEUE.size() || !NATIVE_QUEUE.get(idx).videoId.equals(activeVideoId)) {
+            if (idx < 0 || idx >= NATIVE_QUEUE.size()
+                    || (!NATIVE_QUEUE.get(idx).videoId.equals(activeVideoId)
+                        && !NATIVE_QUEUE.get(idx).matchId.equals(activeVideoId))) {
                 int found = findQueueIndexByVideoIdLocked(activeVideoId);
                 if (found >= 0) idx = found;
             }
             int nextIdx = idx + 1;
+            if (nextIdx >= NATIVE_QUEUE.size() && desiredRepeatMode == 1 && !NATIVE_QUEUE.isEmpty()) {
+                nextIdx = 0;
+            }
             if (nextIdx >= 0 && nextIdx < NATIVE_QUEUE.size()) {
                 return NATIVE_QUEUE.get(nextIdx);
             }
@@ -542,15 +561,20 @@ public class KurfaPlaybackService extends Service {
         }
     }
 
-    private static int advanceNextNativeQueueTrack(NativeQueueTrack[] outTrack) {
+    private static int advanceNextNativeQueueTrack(NativeQueueTrack[] outTrack, boolean wrapRepeatAll) {
         synchronized (QUEUE_LOCK) {
             if (NATIVE_QUEUE.isEmpty()) return -1;
             int idx = nativeQueueIndex;
-            if (idx < 0 || idx >= NATIVE_QUEUE.size() || !NATIVE_QUEUE.get(idx).videoId.equals(activeVideoId)) {
+            if (idx < 0 || idx >= NATIVE_QUEUE.size()
+                    || (!NATIVE_QUEUE.get(idx).videoId.equals(activeVideoId)
+                        && !NATIVE_QUEUE.get(idx).matchId.equals(activeVideoId))) {
                 int found = findQueueIndexByVideoIdLocked(activeVideoId);
                 if (found >= 0) idx = found;
             }
             int nextIdx = idx + 1;
+            if (nextIdx >= NATIVE_QUEUE.size() && wrapRepeatAll && !NATIVE_QUEUE.isEmpty()) {
+                nextIdx = 0;
+            }
             if (nextIdx >= 0 && nextIdx < NATIVE_QUEUE.size()) {
                 nativeQueueIndex = nextIdx;
                 outTrack[0] = NATIVE_QUEUE.get(nextIdx);
@@ -917,8 +941,22 @@ public class KurfaPlaybackService extends Service {
                 if (playbackState == Player.STATE_ENDED) {
                     if (!endedEmittedForTrack) {
                         endedEmittedForTrack = true;
+                        if (desiredRepeatMode == 2 && userRequestedPlayback) {
+                            endedEmittedForTrack = false;
+                            currentPositionMs = 0L;
+                            lastProgressPosMs = 0L;
+                            lastProgressAtMs = SystemClock.elapsedRealtime();
+                            exoPlayer.seekTo(0L);
+                            exoPlayer.play();
+                            scheduleStallWatchdog();
+                            startTimeTick();
+                            updateSessionAndNotification(true);
+                            emitNativeExoEvent("state", null);
+                            emitNativeExoEvent("time", null);
+                            return;
+                        }
                         NativeQueueTrack[] nextHolder = new NativeQueueTrack[1];
-                        int nextIdx = advanceNextNativeQueueTrack(nextHolder);
+                        int nextIdx = advanceNextNativeQueueTrack(nextHolder, desiredRepeatMode == 1);
                         if (nextIdx >= 0 && nextHolder[0] != null) {
                             NativeQueueTrack nextTrack = nextHolder[0];
                             startOrUpdateNativePlayback(
@@ -1117,6 +1155,7 @@ public class KurfaPlaybackService extends Service {
             JSONObject ev = new JSONObject();
             ev.put("type", "trackChanged");
             ev.put("index", index);
+            ev.put("trackId", track.matchId != null ? track.matchId : "");
             ev.put("videoId", track.videoId != null ? track.videoId : "");
             ev.put("title", track.title != null ? track.title : "");
             ev.put("artist", track.artist != null ? track.artist : "");
@@ -1428,7 +1467,7 @@ public class KurfaPlaybackService extends Service {
                     }
                 }
                 if (curTrack == null) {
-                    curTrack = new NativeQueueTrack(activeVideoId, currentTitle, currentArtist, currentThumbUrl);
+                    curTrack = new NativeQueueTrack(activeVideoId, activeVideoId, currentTitle, currentArtist, currentThumbUrl);
                 }
                 svc.emitNativeTrackChangedEvent(curIdx, curTrack);
             }
@@ -1460,14 +1499,22 @@ public class KurfaPlaybackService extends Service {
             ev.put("currentTime", posMs / 1000.0);
             ev.put("duration", durMs > 0L ? (durMs / 1000.0) : 0.0);
             ev.put("videoId", activeVideoId != null ? activeVideoId : "");
+            if (nativeExoMode && activeVideoId != null && !activeVideoId.isEmpty()) {
+                synchronized (QUEUE_LOCK) {
+                    int idx = findQueueIndexByVideoIdLocked(activeVideoId);
+                    if (idx >= 0 && idx < NATIVE_QUEUE.size()) {
+                        NativeQueueTrack qt = NATIVE_QUEUE.get(idx);
+                        if (qt != null && qt.matchId != null && !qt.matchId.isEmpty()) {
+                            ev.put("trackId", qt.matchId);
+                        }
+                        if ("state".equals(type)) ev.put("index", idx);
+                    }
+                }
+            }
             if ("state".equals(type) && nativeExoMode && activeVideoId != null && !activeVideoId.isEmpty()) {
                 ev.put("title", currentTitle != null ? currentTitle : "");
                 ev.put("artist", currentArtist != null ? currentArtist : "");
                 ev.put("cover", currentThumbUrl != null ? currentThumbUrl : "");
-                synchronized (QUEUE_LOCK) {
-                    int idx = findQueueIndexByVideoIdLocked(activeVideoId);
-                    if (idx >= 0) ev.put("index", idx);
-                }
             }
             if (errorMsg != null) {
                 ev.put("error", errorMsg);

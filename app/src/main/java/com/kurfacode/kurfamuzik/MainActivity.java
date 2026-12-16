@@ -486,6 +486,11 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void setNativeRepeatMode(int mode) {
+            KurfaPlaybackService.setRepeatModeNative(mode);
+        }
+
+        @JavascriptInterface
         public void setSkipSilenceNative(boolean enabled) {
             KurfaPlaybackService.setSkipSilenceNative(enabled);
         }
@@ -1217,13 +1222,15 @@ public class MainActivity extends Activity {
         // put the banner on the black loading screen and it vanished again as soon as the
         // system validated the connection and the page reloaded. If such a load fails,
         // onReceivedError raises the banner instead.
-        if (!online && isNetworkCompletelyAbsent() && hasLoadedAppShell) {
+        if (!online && hasLoadedAppShell) {
             try { webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
             isShowingCachedShell = true;
             pendingRetryOnReconnect = true;
-            // The Library is deliberately NOT opened here: the orb waits for a tap or the 15s
-            // countdown, otherwise it disappeared the moment the cached shell committed.
-            showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+            if (isNetworkCompletelyAbsent()) {
+                // The Library is deliberately NOT opened here: the orb waits for a tap or the 15s
+                // countdown, otherwise it disappeared the moment the cached shell committed.
+                showOfflineBanner("K\u00fct\u00fcphanedeki \u015fark\u0131lar\u0131n\u0131z offline modda \u00e7al\u0131\u015fabilir.", true);
+            }
             String cachedUrl = (lastSuccessfulUrl != null && isHttpUrl(lastSuccessfulUrl)) ? lastSuccessfulUrl : TARGET_URL;
             webView.loadUrl(cachedUrl);
             return;
@@ -2432,12 +2439,12 @@ private void applyBackdropBlur(boolean show) {
                 isShowingCachedShell = true;
                 isShowingErrorPage = false;
                 pendingRetryOnReconnect = true;
+                try { view.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK); } catch (Throwable ignored) {}
                 // Offline: the banner outlives the page commit and is dismissed only when the
                 // Library is confirmed open. A spontaneous load (cold start, cached retry)
                 // keeps the orb up and waits for a tap or the 15s countdown; only a
                 // user-initiated navigation opens the Library by itself.
                 showOfflineBanner(null, true);
-                try { view.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT); } catch (Throwable ignored) {}
                 if (pendingLibraryOpenAfterCacheLoad) {
                     pendingLibraryOpenAfterCacheLoad = false;
                     offlineLibraryOpenAttempts = 0;
