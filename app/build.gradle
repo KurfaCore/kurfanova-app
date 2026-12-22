@@ -13,7 +13,7 @@ android {
         // Version metadata must never drop below the live release (v1.3.0 / code 38).
         def rawVersionCode = project.hasProperty('appVersionCode') ? project.property('appVersionCode').toInteger() : 38
         def ciVersionCode = Math.max(rawVersionCode, 38)
-        def ciVersionName = project.hasProperty('appVersionName') ? project.property('appVersionName').toString() : "1.3.9"
+        def ciVersionName = project.hasProperty('appVersionName') ? project.property('appVersionName').toString() : "1.3.10"
         versionCode ciVersionCode
         versionName ciVersionName
 

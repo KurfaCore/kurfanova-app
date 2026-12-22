@@ -4,6 +4,8 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.app.PendingIntent;
+import android.app.RecoverableSecurityException;
 import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentUris;
@@ -78,6 +80,7 @@ import androidx.webkit.WebViewFeature;
 
 import org.json.JSONObject;
 import java.util.HashMap;
+import java.util.Collections;
 import java.util.Map;
 
 import java.io.ByteArrayInputStream;
@@ -105,6 +108,9 @@ public class MainActivity extends Activity {
     private static final int REQUEST_FILE_CHOOSER = 1001;
     private static final int REQUEST_WRITE_STORAGE = 1002;
     private static final int REQUEST_READ_AUDIO = 1003;
+    private static final int REQUEST_DELETE_AUDIO = 1004;
+    private volatile String pendingDeleteAudioRequestId = null;
+    private volatile long pendingDeleteAudioMediaId = -1L;
     private static final int REQUEST_POST_NOTIFICATIONS = 1004;
     private static final int MAX_DATA_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 
@@ -539,6 +545,85 @@ public class MainActivity extends Activity {
                 return;
             }
             executeLocalDeviceAudioScan(safeId);
+        }
+
+        @JavascriptInterface
+        public void deleteLocalDeviceAudioAsync(String mediaIdStr, String requestId) {
+            final String safeId = requestId == null ? "" : requestId.replaceAll("[^A-Za-z0-9_-]", "");
+            if (safeId.isEmpty()) return;
+            if (!isTrustedBridgeOrigin()) return;
+            final long mediaId;
+            try {
+                mediaId = Long.parseLong(mediaIdStr == null ? "" : mediaIdStr.trim());
+            } catch (Throwable t) {
+                JSONObject err = new JSONObject();
+                try { err.put("success", false); err.put("error", "Invalid mediaId"); } catch (Exception ignored) {}
+                dispatchJsCallback("__kurfaNativeDeleteAudioCallback", safeId, err.toString());
+                return;
+            }
+            if (mediaId <= 0L) {
+                JSONObject err = new JSONObject();
+                try { err.put("success", false); err.put("error", "Invalid mediaId"); } catch (Exception ignored) {}
+                dispatchJsCallback("__kurfaNativeDeleteAudioCallback", safeId, err.toString());
+                return;
+            }
+
+            final Uri contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId);
+            final ContentResolver resolver = getContentResolver();
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runOnUiThread(() -> {
+                    try {
+                        PendingIntent pi = MediaStore.createDeleteRequest(resolver, Collections.singletonList(contentUri));
+                        pendingDeleteAudioRequestId = safeId;
+                        pendingDeleteAudioMediaId = mediaId;
+                        startIntentSenderForResult(pi.getIntentSender(), REQUEST_DELETE_AUDIO, null, 0, 0, 0);
+                    } catch (Throwable t) {
+                        pendingDeleteAudioRequestId = null;
+                        pendingDeleteAudioMediaId = -1L;
+                        JSONObject err = new JSONObject();
+                        try { err.put("success", false); err.put("error", String.valueOf(t.getMessage())); } catch (Exception ignored) {}
+                        dispatchJsCallback("__kurfaNativeDeleteAudioCallback", safeId, err.toString());
+                    }
+                });
+                return;
+            }
+
+            submitNativeTask(() -> {
+                JSONObject res = new JSONObject();
+                try {
+                    int rows = resolver.delete(contentUri, null, null);
+                    res.put("success", rows > 0);
+                    res.put("mediaId", String.valueOf(mediaId));
+                    if (rows <= 0) res.put("error", "File not found or already deleted");
+                    dispatchJsCallback("__kurfaNativeDeleteAudioCallback", safeId, res.toString());
+                } catch (SecurityException se) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && se instanceof RecoverableSecurityException) {
+                        RecoverableSecurityException rse = (RecoverableSecurityException) se;
+                        runOnUiThread(() -> {
+                            try {
+                                pendingDeleteAudioRequestId = safeId;
+                                pendingDeleteAudioMediaId = mediaId;
+                                startIntentSenderForResult(
+                                        rse.getUserAction().getActionIntent().getIntentSender(),
+                                        REQUEST_DELETE_AUDIO, null, 0, 0, 0);
+                            } catch (Throwable t) {
+                                pendingDeleteAudioRequestId = null;
+                                pendingDeleteAudioMediaId = -1L;
+                                JSONObject err = new JSONObject();
+                                try { err.put("success", false); err.put("error", String.valueOf(t.getMessage())); } catch (Exception ignored) {}
+                                dispatchJsCallback("__kurfaNativeDeleteAudioCallback", safeId, err.toString());
+                            }
+                        });
+                        return;
+                    }
+                    try { res.put("success", false); res.put("error", "Permission denied"); } catch (Exception ignored) {}
+                    dispatchJsCallback("__kurfaNativeDeleteAudioCallback", safeId, res.toString());
+                } catch (Throwable t) {
+                    try { res.put("success", false); res.put("error", String.valueOf(t.getMessage())); } catch (Exception ignored) {}
+                    dispatchJsCallback("__kurfaNativeDeleteAudioCallback", safeId, res.toString());
+                }
+            });
         }
 
         @JavascriptInterface
@@ -2672,6 +2757,22 @@ private void applyBackdropBlur(boolean show) {
             Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
             fileUploadCallback.onReceiveValue(results);
             fileUploadCallback = null;
+        }
+        if (requestCode == REQUEST_DELETE_AUDIO) {
+            String delId = pendingDeleteAudioRequestId;
+            long mediaId = pendingDeleteAudioMediaId;
+            pendingDeleteAudioRequestId = null;
+            pendingDeleteAudioMediaId = -1L;
+            if (delId != null) {
+                JSONObject res = new JSONObject();
+                try {
+                    boolean ok = resultCode == Activity.RESULT_OK;
+                    res.put("success", ok);
+                    res.put("cancelled", !ok);
+                    res.put("mediaId", String.valueOf(mediaId));
+                } catch (Exception ignored) {}
+                dispatchJsCallback("__kurfaNativeDeleteAudioCallback", delId, res.toString());
+            }
         }
     }
 
