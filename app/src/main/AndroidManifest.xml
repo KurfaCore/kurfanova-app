@@ -65,7 +65,7 @@
             android:name=".KurfaPlaybackService"
             android:enabled="true"
             android:exported="false"
-            android:stopWithTask="false"
+            android:stopWithTask="true"
             android:foregroundServiceType="mediaPlayback" />
     </application>
 

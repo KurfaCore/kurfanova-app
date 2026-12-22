@@ -1020,6 +1020,19 @@ public class KurfaPlaybackService extends Service {
             }
 
             @Override
+            public void onPlaybackSuppressionReasonChanged(int playbackSuppressionReason) {
+                if (!nativeExoMode || exoPlayer == null) return;
+                if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                        && userRequestedPlayback
+                        && !exoPlayer.isPlaying()
+                        && exoPlayer.getPlaybackState() != Player.STATE_ENDED) {
+                    scheduleScreenOffFocusRecovery();
+                }
+                syncNativeForegroundState();
+                emitNativeExoEvent("state", null);
+            }
+
+            @Override
             public void onPlayerError(@NonNull PlaybackException error) {
                 if (!nativeExoMode || exoPlayer == null) return;
                 String msg = error.getMessage() != null ? error.getMessage() : "ExoPlayer playback error";
@@ -1396,9 +1409,10 @@ public class KurfaPlaybackService extends Service {
             // stole focus). The old single-shot check then stranded the song
             // forever, so retry with backoff (bounded ~30s) until the user
             // pauses or the track changes (cancel sites clear pendingFocusRecovery).
-            if (attempts[0] < 20) {
+            if (attempts[0] < 45) {
                 attempts[0]++;
-                MAIN_HANDLER.postDelayed(self[0], 1500L);
+                long delayMs = attempts[0] <= 10 ? 1500L : 3000L;
+                MAIN_HANDLER.postDelayed(self[0], delayMs);
             } else {
                 pendingFocusRecovery = null;
             }
@@ -1493,7 +1507,10 @@ public class KurfaPlaybackService extends Service {
             JSONObject ev = new JSONObject();
             ev.put("type", type);
             ev.put("playing", playingNow);
+            boolean suppressedNow = exoPlayer != null
+                    && exoPlayer.getPlaybackSuppressionReason() != Player.PLAYBACK_SUPPRESSION_REASON_NONE;
             ev.put("buffering", bufferingNow);
+            ev.put("suppressed", suppressedNow);
             ev.put("playWhenReady", exoPlayer != null && exoPlayer.getPlayWhenReady() && userRequestedPlayback);
             ev.put("userPaused", !userRequestedPlayback);
             ev.put("currentTime", posMs / 1000.0);
@@ -1532,24 +1549,12 @@ public class KurfaPlaybackService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
-            // Sticky restart after a system/OEM kill: playback statics are reset.
-            // If a session was playing when the process died, rebuild it (the
-            // system grants startForeground leeway on sticky restarts) instead
-            // of vanishing with the notification.
+            // Never resurrect playback automatically after the OS or user closed the app.
             try {
-                android.content.SharedPreferences prefs = getSharedPreferences("kurfa_playback_session", MODE_PRIVATE);
-                String vid = prefs.getString("videoId", "");
-                if (prefs.getBoolean("playing", false) && vid != null && !vid.isEmpty()) {
-                    long posMs = prefs.getLong("positionMs", 0L);
-                    currentPositionMs = posMs;
-                    startOrUpdateNativePlayback(vid,
-                            prefs.getString("title", "Kurfanova Müzik"),
-                            prefs.getString("artist", "Kurfanova"),
-                            prefs.getString("cover", ""),
-                            posMs / 1000.0);
-                    return START_STICKY;
-                }
+                getSharedPreferences("kurfa_playback_session", MODE_PRIVATE)
+                        .edit().putBoolean("playing", false).apply();
             } catch (Throwable ignored) {}
+            stopForegroundCompat(true);
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -1565,7 +1570,7 @@ public class KurfaPlaybackService extends Service {
             if (vid != null && !vid.isEmpty()) {
                 startOrUpdateNativePlayback(vid, title, artist, cover, startSec);
             }
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
 
         if (ACTION_TOGGLE.equals(action)) {
@@ -1575,7 +1580,7 @@ public class KurfaPlaybackService extends Service {
                 } else {
                     resumeExoInternal();
                 }
-                return START_STICKY;
+                return START_NOT_STICKY;
             }
             boolean targetPlay = !isPlaying;
             cancelPendingFalseSync();
@@ -1598,22 +1603,13 @@ public class KurfaPlaybackService extends Service {
             }
             dispatchPlayPauseJs(targetPlay);
             loadArtworkAsyncIfNeeded();
-            return START_STICKY;
+            return START_NOT_STICKY;
         } else if (ACTION_NEXT.equals(action)) {
             dispatchToJs("kurfaNativeNextTrack");
         } else if (ACTION_PREV.equals(action)) {
             dispatchToJs("kurfaNativePrevTrack");
         } else if (ACTION_STOP.equals(action)) {
-            cancelPendingFalseSync();
-            if (nativeExoMode && exoPlayer != null) {
-                stopExoInternal(true);
-            }
-            nativeExoMode = false;
-            isPlaying = false;
-            KurfaWebView.keepAliveInBackground = false;
-            releaseLocks();
-            stopForegroundCompat(true);
-            stopSelf();
+            shutdownPlaybackAndClearSession();
             return START_NOT_STICKY;
         }
 
@@ -1637,7 +1633,7 @@ public class KurfaPlaybackService extends Service {
             stopForegroundCompat(false);
         }
         loadArtworkAsyncIfNeeded();
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     private void publishMediaMetadataLocked() {
@@ -1921,30 +1917,41 @@ public class KurfaPlaybackService extends Service {
         } catch (Throwable ignored) {}
     }
 
-    @Override
-    public void onTaskRemoved(Intent rootIntent) {
-        super.onTaskRemoved(rootIntent);
-        if (isPlaying || userRequestedPlayback) {
-            // Card swiped from Recents while a song plays: this service is started
-            // (not bound) with stopWithTask=false, so it survives by design. The
-            // user stops playback from the notification close action.
-            return;
-        }
-        nativeExoMode = false;
-        isPlaying = false;
-        KurfaWebView.keepAliveInBackground = false;
+    private void shutdownPlaybackAndClearSession() {
+        cancelPendingFalseSync();
         cancelScreenOffFocusRecovery();
         cancelNextTrackPrefetch();
         stopTimeTick();
         stopStallWatchdog();
         MAIN_HANDLER.removeCallbacks(endedLockReleaseRunnable);
+        userRequestedPlayback = false;
+        savePlaybackSession(false);
+        if (exoPlayer != null) {
+            try {
+                stopExoInternal(true);
+            } catch (Throwable ignored) {}
+        }
+        dispatchPlayPauseJs(false);
+        nativeExoMode = false;
+        isPlaying = false;
+        KurfaWebView.keepAliveInBackground = false;
         releaseLocks();
+        abandonAudioFocus();
         stopForegroundCompat(true);
         stopSelf();
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        // App swiped away from Recents: stop audio, remove notification, release locks & clear session.
+        shutdownPlaybackAndClearSession();
+    }
+
+    @Override
     public void onDestroy() {
+        cancelPendingFalseSync();
+        KurfaWebView.keepAliveInBackground = false;
         if (activeService.get() == this) {
             activeService = new WeakReference<>(null);
         }
